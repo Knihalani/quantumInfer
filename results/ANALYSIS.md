@@ -2,7 +2,7 @@
 
 ## Measured quantumInfer results
 
-All quantumInfer numbers are exact target-model decode measurements on Modal, FP8 checkpoint, 8x NVIDIA B300, tensor parallelism + expert relayout, CUDA graph replay, greedy decoding, short prompts, 128-256 generated tokens. They are single-user research-engine numbers, not continuous-batching serving numbers.
+All quantumInfer numbers are target-measured decode results: proposals only affect speed, while every emitted token is measured by the target model at its own prefix on Modal, FP8 checkpoint, 8x NVIDIA B300, tensor parallelism + expert relayout, CUDA graph replay, greedy decoding, short prompts, 128-256 generated tokens. They are single-user research-engine numbers, not continuous-batching serving numbers.
 
 | configuration | code tok/s | code tokens/pass | chat tok/s | chat tokens/pass |
 |---|---:|---:|---:|---:|

@@ -32,7 +32,7 @@ modal run modal_p27.py --job t_glm --gpus dev
 
 ## Exactness
 
-Speculative proposals only decide which tokens are tested. Every emitted token is produced by the target model's own measurement at its own prefix, so greedy output is exactly the target model's greedy stream and sampled output uses the same deterministic record field for exact sampling.
+Speculative proposals only decide which tokens are tested. Every emitted token is produced by the target model's own measurement at its own prefix, so no draft model approximation enters the output distribution. This is exact within a fixed numerical kernel configuration; as with normal batched LLM serving, changing reduction shapes/order can alter low-order floating-point bits and therefore near-tie greedy continuations.
 
 ## Status
 
