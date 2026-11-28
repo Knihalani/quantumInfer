@@ -58,6 +58,18 @@ One checkpoint load, 8x B300, exact greedy decode, low tail periodicity in every
 
 The important discovery is that no single fixed tree is globally best: code wants long suffix chains, chat wants wider/deeper MTP branching. This is exactly the regime the online tree rule is meant to exploit. In-graph echo reduced the marginal echo cost from host-visible enough to erase its acceptance gain (73.2 vs 77.7 tok/s T=1 chat) to roughly 0.4 ms/pass.
 
+## Cross-round research discoveries
+
+These are broader quantum-inspired inference findings that motivated the GLM design; they were measured primarily on Qwen3-0.6B/8B unless explicitly marked GLM-5.3:
+
+- Deterministic Gumbel coupling through the measurement record came within 3-6% of the optimal coupling for tested proposers. In other words, rejection sampling or another exact verifier could not materially beat the record verifier using the same proposer.
+- Exact T=1 speculation has a measured ceiling: on unpredictable text, no untrained proposer reached even 3.2x the weight-read roofline. Full-size quantized copies propose well but cost too much; small drafters are cheap but agree too little.
+- Exact weights have an information floor: measured bf16 weight entropy was about 10.46-10.50 bits/weight, and exact low-rank or context coding did not break that floor. A separate engine nevertheless stored only a lossless ~12-bit form and decoded it directly into tensor-core fragments without materializing bf16 weights.
+- Energy did not follow FLOPs. Speculative engines sometimes executed 1.7-4.8x more FLOPs per emitted token yet used fewer joules, because energy tracked weight reads and elapsed time more closely than arithmetic count.
+- Exact KV state had a measured lossless floor around 66-69% of bf16 bytes; recompute and lossy-proposal routes did not yield a 10x exact-memory win for 128-token turns.
+- A research cold-start engine for Qwen3-8B reached first token in 1.46s median from an empty container using a static CUDA binary and streamed lossless weights, versus 28.9s for the fastest measured vLLM cold-start configuration. That design is not yet ported to GLM-5.3.
+- On GLM-5.3 itself, verify-pass cost is nearly flat for modest tree widths but not free at 32+ rows: workload-dependent tree shape selection matters more than simply maximizing speculative width.
+
 ## External competitor reference points
 
 These are published serving measurements, not controlled same-harness comparisons:
