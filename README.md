@@ -10,6 +10,18 @@ The engine combines target-exact speculative verification, multi-token predictio
 - `p27/` — GLM-5.3 model adapter, FP8/MoE kernels, Modal launcher, benchmarks, and microbenchmarks.
 - `results/` — measured benchmark artifacts.
 
+## Headline GLM-5.3 measurements
+
+8x NVIDIA B300 on Modal, exact target-measured greedy decode, FP8 checkpoint, single user, 256 generated tokens:
+
+| configuration | code tok/s | chat tok/s | note |
+|---|---:|---:|---|
+| no speculation control | 53.9 | 53.7 | 128-token sweep control |
+| D3/C32 fixed tree | 144.6 | 94.2 | authoritative repeated benchmark |
+| D3/C32/W3 repeat-loop case | 265.4 | 95.9 | code output entered a perfect periodic loop; not representative |
+
+See `results/ANALYSIS.md` for controls, competitor context, caveats, and the full artifact list.
+
 ## Run on Modal
 
 Store the Hugging Face cache in a Modal volume named `qllm-big-vol` mounted at `/vol`, with GLM-5.3 present under HF's standard cache layout. Then:
