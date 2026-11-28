@@ -63,7 +63,15 @@ class QuantumSpeculator(MTPSpeculator):
         self.prev_drafts = torch.full((self.max_num_reqs, K), -1, dtype=torch.int64, device=device)
         self.prev_len = torch.zeros(self.max_num_reqs, dtype=torch.int64, device=device)
         self.pos_arange = torch.arange(K, device=device)
+        # Empirical-Bayes prior by exact suffix-match length bucket.
+        self.match_prior = torch.tensor([0.20, 0.30, 0.45, 0.55, 0.65, 0.72, 0.82, 0.90, 0.95],
+                                        device=device, dtype=torch.float32)
+        self.match_prior_alpha = float(os.environ.get("QUANTUM_MATCH_PRIOR_ALPHA", "8"))
         self.measurements = torch.full((self.max_num_reqs, K + 1), -1, dtype=torch.int64, device=device)
+        self.jacobi_mask = torch.zeros((self.max_num_reqs, K), dtype=torch.bool, device=device)
+        self.jacobi_stats = torch.zeros((K, 2), dtype=torch.float32, device=device)
+        self.jacobi_prior = float(os.environ.get("QUANTUM_JACOBI_PRIOR", "0.55"))
+        self.jacobi_prior_alpha = float(os.environ.get("QUANTUM_JACOBI_PRIOR_ALPHA", "8"))
         if self.use_measurements:
             global _MEASUREMENTS
             _MEASUREMENTS = self.measurements
@@ -106,6 +114,16 @@ class QuantumSpeculator(MTPSpeculator):
         n = input_batch.num_reqs
         idx = input_batch.idx_mapping
         K = self.num_speculative_steps
+        if self.use_jacobi and not dummy_run:
+            pos = self.pos_arange.unsqueeze(0)
+            accepted = (num_sampled.long() - 1).clamp_min(0)
+            verified = accepted + num_rejected.long()
+            observed = ((pos <= accepted.unsqueeze(1)) & (pos < verified.unsqueeze(1))
+                        & self.jacobi_mask[idx])
+            hit = observed & (pos < accepted.unsqueeze(1))
+            self.jacobi_stats[:, 0] += hit.sum(dim=0).float()
+            self.jacobi_stats[:, 1] += observed.sum(dim=0).float()
+            self.jacobi_mask[idx, :] = False
         if mtp_k < outer_k:
             drafts[:, mtp_k:outer_k] = -1
         if self.suffix is not None and n <= self.suffix_max_batch:
@@ -115,6 +133,17 @@ class QuantumSpeculator(MTPSpeculator):
                 dp_sync_state=dp_sync_state, dummy_run=dummy_run,
                 skip_attn_for_dummy_run=skip_attn_for_dummy_run, mm_inputs=mm_inputs,
                 is_profile=is_profile, num_speculative_tokens=outer_k)
+            if self.suffix.enable_adaptive_verification:
+                bucket = self.suffix.last_bucket[idx].long().clamp_min(0)
+                stats = self.suffix.accept_stats[bucket, :outer_k].float()
+                acc = stats[:, :, 0]
+                obs = stats[:, :, 1]
+                prior = self.match_prior[(bucket % 9).clamp(max=8)].unsqueeze(1)
+                alpha = self.match_prior_alpha
+                conf = (acc + prior * alpha) / (obs + alpha)
+                valid = self.suffix.num_valid[idx].unsqueeze(1) > self.pos_arange[:outer_k].unsqueeze(0)
+                self.suffix.draft_token_confidence_probs[idx, :outer_k] = torch.where(
+                    valid, conf, torch.zeros_like(conf))
             if self.mix_mode == "confidence":
                 # Collapse each request to one coherent world: mixing individual positions
                 # would leave MTP suffixes conditioned on tokens they did not actually
@@ -139,26 +168,37 @@ class QuantumSpeculator(MTPSpeculator):
             oldlen = self.prev_len[idx]
             shift = (cur - oldlen).clamp(0, K - 1)
             src = self.pos_arange[:outer_k].unsqueeze(0) + shift.unsqueeze(1)
-            valid = (src < K) & (shift.unsqueeze(1) > 0)
+            valid_draft = (src < K) & (shift.unsqueeze(1) > 0)
+            valid_meas = (src <= K) & (shift.unsqueeze(1) > 0)
             old_draft = self.prev_drafts[idx]
             jac = torch.gather(old_draft, 1, src.clamp(max=K - 1))
+            live = valid_draft
             if self.use_measurements:
                 # Rejected-position target measurements are stronger than old draft
                 # tokens: they already include target-model corrections near the fixed point.
                 old_meas = self.measurements[idx]
                 jac_meas = torch.gather(old_meas, 1, src.clamp(max=K))
-                use_meas = valid & (jac_meas >= 0)
+                use_meas = valid_meas & (jac_meas >= 0)
                 jac = torch.where(use_meas, jac_meas, jac)
+                live = use_meas | (valid_draft & ~use_meas)
             # Fixed-point history is most useful beyond the learned MTP prefix. It only
             # overwrites suffix slots where it actually has a live retrospective guess.
             tail = slice(max(mtp_k, 1), outer_k)
-            ok = valid[:, tail] & (jac[:, tail] >= 0)
+            ok = live[:, tail] & (jac[:, tail] >= 0)
             drafts[:, tail] = torch.where(ok, jac[:, tail], drafts[:, tail])
+            jstats = self.jacobi_stats[tail, :]
+            jconf = ((jstats[:, 0] + self.jacobi_prior * self.jacobi_prior_alpha)
+                     / (jstats[:, 1] + self.jacobi_prior_alpha))
             self.draft_token_confidence_probs[idx, tail] = torch.where(
-                ok, torch.full_like(self.draft_token_confidence_probs[idx, tail], 0.35),
+                ok, jconf.unsqueeze(0).expand_as(self.draft_token_confidence_probs[idx, tail]),
                 self.draft_token_confidence_probs[idx, tail])
+            self.jacobi_mask[idx, tail] = self.jacobi_mask[idx, tail] | ok
         self.prev_drafts[idx, :outer_k] = drafts[:, :outer_k]
         self.prev_len[idx] = self.req_states.total_len.gpu[idx].long()
+        if self.use_measurements:
+            # Measurements belong to one verification epoch. Positions trimmed by
+            # adaptive verification must not reappear later as stale fixed-point guesses.
+            self.measurements.fill_(-1)
         return drafts
 
 
