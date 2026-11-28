@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+out/
+logs/
+node_modules/
+*.tgz
