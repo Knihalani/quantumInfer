@@ -41,6 +41,19 @@ The D3/C32/W3 code result is real target-model decode but not representative gen
 
 The matched no-speculation single-user control is 50.3 tok/s on WikiText and 50.2 tok/s on Shakespeare, so D3/C32/W1 is 1.81x/1.36x faster on those non-degenerate controls; W3 is 1.76x/1.46x. Static exact-sampling batch decode (random 32-token prompts, 128 generated tokens, no continuous batching) reaches 175-176 aggregate tok/s at B4, 305-308 at B8, and 530-531 at B16 across the 8-GPU node.
 
+
+### Fused-candidate multi-shape comparison (2026-11-28 evening)
+
+One checkpoint load, 8x B300, exact greedy decode, low tail periodicity in every stream:
+
+| configuration | code tok/s | chat tok/s | interpretation |
+|---|---:|---:|---|
+| D3/C32/W1 | 148.3 (5.20 tok/pass) | 96.6 (3.40) | long suffix chain wins repetitive code |
+| D4/C8/W3 + 65,536-token draft vocab | 106.3 (3.36) | 116.7 (3.70) | wider/deeper MTP wins chat and cuts pass cost |
+| same + in-graph echo E2 | 103.9 (3.31) | 115.1 (3.70) | echo costs only ~0.4 ms/pass after graph capture, but adds no greedy acceptance here |
+
+The important discovery is that no single fixed tree is globally best: code wants long suffix chains, chat wants wider/deeper MTP branching. This is exactly the regime the online tree rule is meant to exploit. In-graph echo reduced the marginal echo cost from host-visible enough to erase its acceptance gain (73.2 vs 77.7 tok/s T=1 chat) to roughly 0.4 ms/pass.
+
 ## External competitor reference points
 
 These are published serving measurements, not controlled same-harness comparisons:
