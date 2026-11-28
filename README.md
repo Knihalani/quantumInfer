@@ -60,6 +60,19 @@ modal run modal_p27.py --job t_gsuf --gpus dev
 modal run modal_p27.py --job t_jac --gpus dev
 ```
 
+## Competitor harness
+
+The same code/chat decode harness can run vLLM or SGLang from their official images. Example direct comparison on 8x B300:
+
+```bash
+P27_GPU=B300:8 modal run modal_comp.py::main \
+  --engine vllm --mode mtp --k 5 --tag b300mtp \
+  --plan '{"single":["code","chat"],"reps":1}' \
+  --opts '{"max_len":4096,"max_seqs":8}'
+```
+
+The reported vLLM configuration uses TP8, MTP5, and FP8 KV cache, matching the published GLM-5.3 serving recipe. FP8 KV is lossy, so that configuration is a speed-favorable competitor reference rather than an exactness-matched configuration.
+
 ## Exactness
 
 Speculative proposals only decide which tokens are tested. Every emitted token is produced by the target model's own measurement at its own prefix, so no draft model approximation enters the output distribution. This is exact within a fixed numerical kernel configuration; as with normal batched LLM serving, changing reduction shapes/order can alter low-order floating-point bits and therefore near-tie greedy continuations.
