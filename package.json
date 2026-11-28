@@ -1,13 +1,14 @@
 {
   "name": "quantuminfer",
-  "version": "0.1.1",
-  "description": "Installer and CLI bootstrap for quantumInfer, a quantum-inspired exact speculative LLM inference research engine",
+  "version": "0.2.0",
+  "description": "Installer and CLI bootstrap for quantumInfer: quantum-inspired speculative inference plus a production vLLM plugin",
   "type": "module",
   "bin": {
     "quantuminfer": "./bin/quantuminfer.js"
   },
   "files": [
     "bin",
+    "vllm_plugin",
     "engine",
     "p27",
     "c27",

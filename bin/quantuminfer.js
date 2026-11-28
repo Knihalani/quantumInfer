@@ -12,7 +12,7 @@ function sh(cmd, args, opts = {}) {
   return r.status === 0;
 }
 function usage() {
-  console.log(`quantuminfer — bootstrap the quantumInfer Python/CUDA research engine
+  console.log(`quantuminfer — bootstrap quantumInfer research engine and production vLLM plugin
 
 Usage:
   quantuminfer install [dir]   copy the engine source tree (default: ./quantumInfer)
@@ -34,12 +34,12 @@ else if (cmd === 'quickstart') {
     process.exit(1);
   }
   mkdirSync(dest, { recursive: true });
-  for (const x of ['engine', 'p27', 'c27', 'data', 'results', 'README.md', 'LICENSE']) {
+  for (const x of ['engine', 'p27', 'c27', 'data', 'results', 'vllm_plugin', 'README.md', 'LICENSE']) {
     cpSync(join(root, x), join(dest, x), { recursive: true });
   }
   console.log(`Installed quantumInfer source to ${dest}`);
   console.log('Next: python3 -m pip install modal torch --user && modal setup');
-  console.log(`Then: cd ${dest}/p27 && modal run modal_p27.py --job t_align --gpus dev`);
+  console.log(`Then: cd ${dest}/p27 && modal run modal_p27.py --job t_align --gpus dev\nProduction vLLM path: python3 -m pip install vllm==0.34.0 ${dest}/vllm_plugin`);
 } else if (cmd === 'doctor') {
   let ok = true;
   for (const x of ['python3', 'modal', 'git']) ok = sh(x, ['--version'], { stdio: 'pipe' }) && ok;
