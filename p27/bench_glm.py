@@ -147,7 +147,7 @@ def _save_partial(R, tag):
 
 
 def main(rank=0, world=1, model=SNAP, plan=None, smax=2048, B_alloc=1, expert_shard="ep_tp", reps=2, D=None, C=8,
-         tag="bench", load_only=False, fast=True, align_triton=False, ar32=True, fp8a8=False, E=0, EW=1, W=1, online=False, SN=4, dvocab=0):
+         tag="bench", load_only=False, fast=True, align_triton=False, ar32=True, fp8a8=False, E=0, EW=1, W=1, online=False, SN=4, dvocab=0, ODs=None, OCs=None, OEs=None):
     import pmodel
     import pblocks as PB
     import spec as SP
@@ -204,8 +204,10 @@ def main(rank=0, world=1, model=SNAP, plan=None, smax=2048, B_alloc=1, expert_sh
                     if online:
                         # bounded online rule: adaptive MTP depth/sibling width plus echo/no-echo variants, without an
                         # impractical full Cartesian capture of every historically supported shape
-                        eng = SP.OnlineTree(m, Ds=tuple(dict.fromkeys((max(1, Dm - 1), Dm, Dm + 1))), Ws=tuple(dict.fromkeys((1, max(W, 1)))), C=C, Cs=tuple(dict.fromkeys((0, 8, C))),
-                                            T=T, uid=seq, E=E, EW=EW, SN=SN, dvocab=(dvocab or None), Es=((0, E) if E else (0,)),
+                        eng = SP.OnlineTree(m, Ds=tuple(ODs or (2, 3, 4, 5, 6)), Ws=tuple(dict.fromkeys((1, max(W, 1)))), C=C,
+                                            Cs=tuple(OCs or dict.fromkeys((0, 8, C))),
+                                            T=T, uid=seq, E=E, EW=EW, SN=SN, dvocab=(dvocab or None),
+                                            Es=tuple(OEs if OEs is not None else ((0, E) if E else (0,))),
                                             start=(Dm, max(W, 1)))
                         eng.prepare(ids)
                     else:
