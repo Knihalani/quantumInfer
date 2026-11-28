@@ -14,6 +14,7 @@ All quantumInfer numbers are target-measured decode results: proposals only affe
 | bounded online tree before rank-consistency fix, 8x B300 | 78.9 | 2.93 | 88.6 | 3.31 |
 | fixed bounded online tree, 8x B300, adaptive C8/C32 + echo/no-echo | 139.2 | 5.20 | 91.1 | 3.36 |
 | final repeated, 8x B300, D3/C32, fused router | 144.6 | 5.20 | 94.2 | 3.40 |
+| non-degenerate text, 8x B300, D3/C32/W1 | WikiText 91.1; Shakespeare 68.1 | 3.40; 2.52 | - | - |
 | repeat-loop case, 8x B300, D3/C32/W3 | 265.4 | 9.81 | 95.9 | 3.59 |
 
 The final authoritative repeated benchmark is `res_glm_final_c32_b300.json`: code 144.6 tok/s at 5.20 target-verified tokens/pass; chat 94.2 tok/s at 3.40 tokens/pass; zero runtime errors over three timed repetitions per case.
