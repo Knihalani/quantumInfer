@@ -75,11 +75,11 @@ These are broader quantum-inspired inference findings that motivated the GLM des
 
 Same GLM-5.3 checkpoint, same Modal volume, same 8x NVIDIA B300 node shape, same code/chat single-user harness, vLLM 0.34.0 with TP8, MTP5 speculative decoding, and FP8 KV cache (the published vLLM recipe configuration; FP8 KV is lossy and favors vLLM):
 
-| engine | code tok/s | chat tok/s | engine-up s | notes |
-|---|---:|---:|---:|---|
-| quantumInfer best fixed/code shape | 148.3 | 96.6 | 128.7 | D3/C32, exact target-measured greedy |
-| quantumInfer best chat shape | 106.3 | 116.7 | 128.7 | D4/C8/W3 + truncated draft vocab |
-| vLLM 0.34.0 MTP5 FP8-KV | 525.5 | 344.1 | 1601.1 | direct measurement, same harness |
+| engine | code tok/s | chat tok/s | notes |
+|---|---:|---:|---|
+| quantumInfer best fixed/code shape | 148.3 | 96.6 | D3/C32, exact target-measured greedy |
+| quantumInfer best chat shape | 106.3 | 116.7 | D4/C8/W3 + truncated draft vocab |
+| vLLM 0.34.0 MTP5 FP8-KV | 525.5 | 344.1 | direct measurement, same harness |
 
 Shape-specialized quantumInfer ratios against direct vLLM: 0.28x on code and 0.34x on chat. The fixed D3/C32 shape alone is 0.28x vLLM on code and 0.28x on chat. These are single-user research/decode numbers, not production continuous-batching throughput.
 
