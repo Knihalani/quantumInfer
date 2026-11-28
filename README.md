@@ -60,6 +60,20 @@ modal run modal_p27.py --job t_gsuf --gpus dev
 modal run modal_p27.py --job t_jac --gpus dev
 ```
 
+## Recommended GLM-5.3 shapes
+
+Measured workload-dependent starting points:
+
+- repetitive code / repetitive text: `D=3 C=32 W=1` — best code shape measured.
+- chat / branching natural language: `D=4 C=8 W=3 dvocab=65536` — best chat shape measured.
+- exact T=1 research: `D=3 C=16 J=8` — Jacobi fixed-point chain configuration currently under full-scale validation.
+
+Example chat-shape benchmark argument fragment:
+
+```bash
+--arg '{"plan":{"single":["chat"],"single_t1":[],"batched":[],"shared":[],"ttft":[]},"reps":1,"D":4,"C":8,"W":3,"dvocab":65536,"align_triton":true,"ar32":true}'
+```
+
 ## Competitor harness
 
 The same code/chat decode harness can run vLLM or SGLang from their official images. Example direct comparison on 8x B300:
