@@ -10,6 +10,10 @@ The engine combines target-exact speculative verification, multi-token predictio
 - `p27/` — GLM-5.3 model adapter, FP8/MoE kernels, Modal launcher, benchmarks, and microbenchmarks.
 - `results/` — measured benchmark artifacts.
 
+## What “quantum-inspired” means here
+
+The engine is classical CUDA inference organized around measurement semantics. Target-model logits act as measurement scores, a deterministic Gumbel measurement record makes sampling reproducible token-by-token, and speculative branches are only proposals. Every emitted token is measured by the target model at its own accepted prefix, so speculation changes speed rather than the model distribution within a fixed kernel configuration.
+
 ## Headline GLM-5.3 measurements
 
 8x NVIDIA B300 on Modal, exact target-measured greedy decode, FP8 checkpoint, single user, 256 generated tokens:

@@ -1,5 +1,9 @@
 # quantumInfer GLM-5.3 benchmark notes
 
+## Quantum-inspired execution model
+
+This is a classical accelerator inspired by quantum measurement, not a quantum-hardware simulator. Target-model logits are treated as measurement amplitudes/scores; a deterministic Gumbel measurement record converts them into reproducible token outcomes. MTP heads, suffix chains, and echo only propose branches. The target model performs the authoritative measurement at every accepted prefix, so speculative execution changes latency but not the model distribution under a fixed numerical kernel configuration.
+
 ## Measured quantumInfer results
 
 All quantumInfer numbers are target-measured decode results: proposals only affect speed, while every emitted token is measured by the target model at its own prefix. Measurements use the FP8 checkpoint on Modal, 8x NVIDIA B300, tensor parallelism plus expert relayout, CUDA graph replay, greedy decoding, and 128-256 generated tokens. They are single-user research-engine numbers, not continuous-batching serving numbers.
