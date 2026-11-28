@@ -85,6 +85,10 @@ Shape-specialized quantumInfer ratios against direct vLLM: 0.28x on code and 0.3
 
 The decisive comparison is acceptance versus pass cost. quantumInfer matches or slightly exceeds vLLM's measured target-verified acceptance (5.20 versus 5.10 tokens/pass on code; 3.70 versus 3.47 on chat with the best chat shape), but vLLM executes a pass in roughly 9.7-10.1ms versus roughly 31.7-35.2ms for the research engine. In other words, acceptance is no longer the bottleneck; production kernel, collective, and runtime efficiency is. The highest-value follow-up is therefore to port the measurement-record tree proposers onto a vLLM-class optimized runtime rather than to widen the speculative tree blindly.
 
+### Full-scale Jacobi T=1 result
+
+D3/C16/W1 exact T=1 chat on 8x B300: J8 measured 87.7 tok/s at 2.87 tokens/pass versus the same-shape no-Jacobi control at 77.7 tok/s and 2.50 tokens/pass. Speed ratio 1.13x. Artifacts: `res_glm_t1_j8_b300.json` and `res_glm_t1_e0_b300.json`.
+
 ## External competitor reference points
 
 These are published serving measurements, not controlled same-harness comparisons:
