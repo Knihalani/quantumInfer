@@ -11,6 +11,12 @@ import modal
 HERE = os.path.dirname(os.path.abspath(__file__))
 GPUDIR = os.path.dirname(HERE)
 ROOT = os.path.dirname(GPUDIR)
+
+
+def repo_path(*parts):
+    """original research-tree location, with the flat standalone-repo layout as fallback."""
+    a = os.path.join(ROOT, *parts)
+    return a if os.path.exists(a) else os.path.join(GPUDIR, *parts)
 image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("git", "build-essential")
@@ -20,8 +26,8 @@ image = (
                  "blobfile", "pillow")
     .env({"HF_HOME": "/vol/hf", "TOKENIZERS_PARALLELISM": "false",
           "TRITON_CACHE_DIR": "/tmp/triton", "TORCH_NCCL_ASYNC_ERROR_HANDLING": "1"})
-    .add_local_file(os.path.join(ROOT, "data", "input.txt"), "/root/data/shakespeare.txt")
-    .add_local_file(os.path.join(ROOT, "data", "wikitext", "test.txt"), "/root/data/wikitext.txt")
+    .add_local_file(repo_path("data", "input.txt"), "/root/data/shakespeare.txt")
+    .add_local_file(repo_path("data", "wikitext", "test.txt"), "/root/data/wikitext.txt")
     .add_local_dir(os.path.join(GPUDIR, "engine"), "/root/engine", ignore=["__pycache__", "*.txt", "*.json"])
     .add_local_dir(HERE, "/root/p27", ignore=["*.json", "*.log", "__pycache__", "*.txt", "logs", "out", "recipes",
                                                "*.md"])

@@ -15,7 +15,13 @@ import modal
 HERE = os.path.dirname(os.path.abspath(__file__))
 GPUDIR = os.path.dirname(HERE)
 ROOT = os.path.dirname(GPUDIR)
-C27 = os.path.join(GPUDIR, "exp_c27_engines")
+
+
+def repo_path(*parts):
+    """original research-tree location, with the flat standalone-repo layout as fallback."""
+    a = os.path.join(ROOT, *parts)
+    return a if os.path.exists(a) else os.path.join(GPUDIR, *parts)
+C27 = repo_path("c27") if os.path.exists(repo_path("c27")) else os.path.join(GPUDIR, "exp_c27_engines")
 VOL = modal.Volume.from_name("qllm-big-vol")
 RVOL = modal.Volume.from_name("qllm-p27-vol", create_if_missing=True)
 ENV = {"HF_HOME": "/vol/hf", "HF_HUB_OFFLINE": "1", "TOKENIZERS_PARALLELISM": "false",
@@ -31,8 +37,8 @@ def _img(engine):
           .env(ENV))
     for src, dst in [(os.path.join(C27, "harness27.py"), "/root/c27/harness27.py"),
                      (os.path.join(C27, "adapters.py"), "/root/c27/adapters.py"),
-                     (os.path.join(ROOT, "data", "input.txt"), "/root/c27/shakespeare.txt"),
-                     (os.path.join(ROOT, "data", "wikitext", "test.txt"), "/root/c27/wikitext.txt")]:
+                     (repo_path("data", "input.txt"), "/root/c27/shakespeare.txt"),
+                     (repo_path("data", "wikitext", "test.txt"), "/root/c27/wikitext.txt")]:
         im = im.add_local_file(src, dst)
     return im
 
