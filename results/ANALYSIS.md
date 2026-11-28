@@ -78,13 +78,14 @@ These competitor numbers are high-concurrency serving totals, often FP4 or simul
 1. Target-exact tree verification: every emitted token is the target model measurement at its own prefix.
 2. Multi-token prediction plus whole-context suffix chains in one CUDA-graph captured verification tree.
 3. Wide 32+ row speculative trees enabled by replacing 32-bit ancestor masks with 64-bit masks.
-4. Amplitude echo: target logits from the prior pass are re-measured under future deterministic record fields to create free proposals.
-5. Bounded OnlineTree adaptation over suffix/echo/MTP shapes, with measured per-shape graph cost.
-6. Parallel expert dispatch/align: exact CUDA-graph-safe expert sorting in about 8-12 us even for wide trees.
-7. Split-K block-FP8 dense GEMMs with row-width-aware tile tuning and fused reduction.
-8. Grouped block-FP8 MoE expert GEMMs plus fused routed-weight expert combine.
-9. Mixed-format MLA projection fusion across FP8 row-concatenated q/kv/indexer projections.
-10. NVSHMEM symmetric-memory one-shot tensor-parallel allreduce, about 10-11 us versus 23-40 us NCCL in decode-shaped microbenchmarks.
+4. Amplitude echo: target logits from the prior pass are re-measured under future deterministic record fields to create free proposals. Echo candidate extraction is now fused and captured in the CUDA graph instead of running as eager host-side full-vocab Gumbel arithmetic.
+5. In-graph whole-context suffix drafting: the suffix n-gram lookup scans a compact token-history tensor inside the same CUDA graph. Tiny-model validation produces exactly the same greedy/T=1 streams and identical acceptance as the host-dictionary implementation.
+6. Bounded OnlineTree adaptation over suffix/echo/MTP shapes, with measured per-shape graph cost and SPMD rank-consensus shape selection.
+7. Parallel expert dispatch/align: exact CUDA-graph-safe expert sorting in about 8-12 us even for wide trees.
+8. Split-K block-FP8 dense GEMMs with row-width-aware tile tuning and fused reduction.
+9. Grouped block-FP8 MoE expert GEMMs plus fused routed-weight expert combine.
+10. Mixed-format MLA projection fusion across FP8 row-concatenated q/kv/indexer projections.
+11. NVSHMEM symmetric-memory one-shot tensor-parallel allreduce, about 10-11 us versus 23-40 us NCCL in decode-shaped microbenchmarks.
 
 ## Surprising discoveries
 
