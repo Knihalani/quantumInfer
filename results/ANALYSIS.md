@@ -1,0 +1,47 @@
+# quantumInfer GLM-5.3 benchmark notes
+
+## Measured quantumInfer results
+
+All quantumInfer numbers are exact target-model decode measurements on Modal, FP8 checkpoint, 8x NVIDIA B300, tensor parallelism + expert relayout, CUDA graph replay, greedy decoding, short prompts, 128-256 generated tokens. They are single-user research-engine numbers, not continuous-batching serving numbers.
+
+| configuration | code tok/s | code tokens/pass | chat tok/s | chat tokens/pass |
+|---|---:|---:|---:|---:|
+| initial integrated baseline, 8x B200, D3/C8 | 95.7 | 4.72 | 69.8 | 3.45 |
+| first optimized, 8x B200, D3/C8 | 87.3 | 2.93 | 98.9 | 3.31 |
+| optimized, 8x B300, D3/C8 | 113.4 | 3.40 | 108.4 | 3.27 |
+| tuned/wide tree sweep, 8x B300, D3/C32 | 169.2 | 6.10 | 103.5 | 3.76 |
+| tuned/echo sweep, 8x B300, D3/C16/E8/EW3 | 151.6 | 5.57 | 99.1 | 3.66 |
+| bounded online tree, 8x B300, adaptive C8/C32 + echo/no-echo | 78.9 | 2.93 | 88.6 | 3.31 |
+
+The final authoritative repeated benchmark is `res_glm_final_c32_b300.json` when present.
+
+## External competitor reference points
+
+These are published serving measurements, not controlled same-harness comparisons:
+
+- InferenceX/SemiAnalysis GLM-5.3 on B200: SGLang FP8 sustains 13,575 aggregate output tokens/s/GPU at 50 tokens/s/user; Dynamo SGLang FP4 reaches 18,177 aggregate tokens/s/GPU at 75 tokens/s/user and 17,724 at 100 tokens/s/user; peak measured throughput 19,950 tokens/s/GPU.
+- NVIDIA Dynamo GLM-5.3-Flash synthetic speculative benchmark: simulated acceptance length 2.5657; SGLang aggregated B200 reports 579.1 system output tok/s/GPU and 50.7 user output tok/s P50 at concurrency 56; GB200 disaggregated reports 619.7 system output tok/s/GPU and 80.1 user output tok/s P50 at concurrency 128.
+
+These competitor numbers are high-concurrency serving totals, often FP4 or simulated-acceptance configurations. quantumInfer's current numbers are exact FP8 single-user decode across an 8-GPU node. Therefore quantumInfer should not yet be claimed as a serving-throughput winner; its current advantage is speculative-tree depth/acceptance research and exactness, while vLLM/SGLang/Dynamo remain far ahead as production serving systems.
+
+## Key innovations integrated
+
+1. Target-exact tree verification: every emitted token is the target model measurement at its own prefix.
+2. Multi-token prediction plus whole-context suffix chains in one CUDA-graph captured verification tree.
+3. Wide 32+ row speculative trees enabled by replacing 32-bit ancestor masks with 64-bit masks.
+4. Amplitude echo: target logits from the prior pass are re-measured under future deterministic record fields to create free proposals.
+5. Bounded OnlineTree adaptation over suffix/echo/MTP shapes, with measured per-shape graph cost.
+6. Parallel expert dispatch/align: exact CUDA-graph-safe expert sorting in about 8-12 us even for wide trees.
+7. Split-K block-FP8 dense GEMMs with row-width-aware tile tuning and fused reduction.
+8. Grouped block-FP8 MoE expert GEMMs plus fused routed-weight expert combine.
+9. Mixed-format MLA projection fusion across FP8 row-concatenated q/kv/indexer projections.
+10. NVSHMEM symmetric-memory one-shot tensor-parallel allreduce, about 10-11 us versus 23-40 us NCCL in decode-shaped microbenchmarks.
+
+## Surprising discoveries
+
+- Long suffix chains are extremely strong on repetitive code: D3/C32 reached 6.10 exact target-verified tokens/pass and 169 tok/s in the sweep.
+- The same long suffix chain hurts chat because speculative row cost rises faster than acceptance; adaptivity is necessary in general.
+- Echo helps code but is not universally positive once its extra rows and host fill cost are included.
+- The full online rule was worse than the best fixed shape in the first GLM test, despite being theoretically attractive; host adaptation and shape switching are not free at this scale.
+- CUDA-graph timing exposed operations that look cheap eagerly but dominate captured decode: dispatch alignment, reduction glue, and collective latency.
+- The wide-tree blocker was a hidden 31-row ancestor bitmask limit, not a model-quality or speculative-decoding limit.
