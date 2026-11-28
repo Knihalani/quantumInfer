@@ -214,8 +214,13 @@ class SpecEngine:
         """record measurement at absolute position pos (B,) + the next W-1 candidates of the same scores."""
         z = self._ban(z)
         rid = self._rid(pos)
-        d = measure(z, rid, self.T)
         Wc = max(self.W, self.Wobs)
+        if z.is_cuda:
+            from record import gumbel_topk
+            tk = gumbel_topk(z, rid, self.T, Wc)
+            d = tk[:, 0]
+            return d, (tk[:, 1:] if Wc > 1 else None)
+        d = measure(z, rid, self.T)
         if Wc == 1:
             return d, None
         if self.T == 0:
