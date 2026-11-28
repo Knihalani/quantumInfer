@@ -1,0 +1,29 @@
+{
+ "topk_shape": [
+  6,
+  3
+ ],
+ "topk_bounds": true,
+ "topk_unique": true,
+ "T0.0_E0_tok_per_pass": 1.0952380952380953,
+ "T0.0_E2_tok_per_pass": 1.2105263157894737,
+ "T0.0_echo_exact": true,
+ "T1.0_E0_tok_per_pass": 2.875,
+ "T1.0_E2_tok_per_pass": 2.875,
+ "T1.0_echo_exact": true,
+ "summary": {
+  "topk_shape": [
+   6,
+   3
+  ],
+  "topk_bounds": true,
+  "topk_unique": true,
+  "T0.0_E0_tok_per_pass": 1.0952380952380953,
+  "T0.0_E2_tok_per_pass": 1.2105263157894737,
+  "T0.0_echo_exact": true,
+  "T1.0_E0_tok_per_pass": 2.875,
+  "T1.0_E2_tok_per_pass": 2.875,
+  "T1.0_echo_exact": true
+ },
+ "job_s": 20.56239676475525
+}

@@ -1,0 +1,21 @@
+{
+ "T0.0_gs0_tok_per_pass": 1.0,
+ "T0.0_gs1_tok_per_pass": 1.0,
+ "T0.0_exact": true,
+ "T0.0_same_acceptance": true,
+ "T1.0_gs0_tok_per_pass": 2.7857142857142856,
+ "T1.0_gs1_tok_per_pass": 2.7857142857142856,
+ "T1.0_exact": true,
+ "T1.0_same_acceptance": true,
+ "summary": {
+  "T0.0_gs0_tok_per_pass": 1.0,
+  "T0.0_gs1_tok_per_pass": 1.0,
+  "T0.0_exact": true,
+  "T0.0_same_acceptance": true,
+  "T1.0_gs0_tok_per_pass": 2.7857142857142856,
+  "T1.0_gs1_tok_per_pass": 2.7857142857142856,
+  "T1.0_exact": true,
+  "T1.0_same_acceptance": true
+ },
+ "job_s": 12.994991302490234
+}
