@@ -189,8 +189,9 @@ def main(rank=0, world=1, model=SNAP, plan=None, smax=2048, B_alloc=1, expert_sh
                     if online:
                         # bounded online rule: adaptive MTP depth/sibling width plus echo/no-echo variants, without an
                         # impractical full Cartesian capture of every historically supported shape
-                        eng = SP.OnlineTree(m, Ds=(2, 3, 4), Ws=(1, 3), C=C, Cs=(C,), T=T, uid=seq,
-                                            E=E, EW=EW, Es=((0, E) if E else (0,)), start=(Dm, max(W, 1)))
+                        eng = SP.OnlineTree(m, Ds=(Dm,), Ws=(max(W, 1),), C=C, Cs=((8, C) if C > 8 else (C,)),
+                                            T=T, uid=seq, E=E, EW=EW, Es=((0, E) if E else (0,)),
+                                            start=(Dm, max(W, 1)))
                         eng.prepare(ids)
                     else:
                         eng = SP.SpecEngine(m, D=Dm, C=C, W=W, T=T, uid=seq, E=E, EW=EW)
