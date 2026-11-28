@@ -44,7 +44,7 @@ cd quantumInfer/p27
 
 ```bash
 pip install vllm==0.34.0
-pip install ./vllm_plugin
+pip install "git+https://github.com/Knihalani/quantumInfer.git#subdirectory=vllm_plugin"
 
 # Offline or serve use: method "quantum" is registered by the installed entry point.
 vllm serve zai-org/GLM-5.3 \
