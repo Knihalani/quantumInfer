@@ -17,7 +17,8 @@ The engine combines target-exact speculative verification, multi-token predictio
 | configuration | code tok/s | chat tok/s | note |
 |---|---:|---:|---|
 | no speculation control | 53.9 | 53.7 | 128-token sweep control |
-| D3/C32 fixed tree | 144.6 | 94.2 | authoritative repeated benchmark |
+| D3/C32 fixed tree | 144.6 | 94.2 | authoritative repeated benchmark; 148.3/96.6 in the later one-load comparison |
+| D4/C8/W3 + truncated draft vocab | 106.3 | 116.7 | best chat shape in the one-load comparison |
 | D3/C32/W3 repeat-loop case | 265.4 | 95.9 | code output entered a perfect periodic loop; not representative |
 
 See `results/ANALYSIS.md` for controls, competitor context, caveats, and the full artifact list.
