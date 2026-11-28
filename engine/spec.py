@@ -79,7 +79,7 @@ class SpecEngine:
         return 1 + d * W + C + J + Dd + E * EW
 
     def __init__(self, m, D=3, C=8, W=1, T=0.0, uid=0, mtp_hidden="final", B=1, dvocab=None, J=0, draft=None,
-                 Dd=0, Wobs=1, mask_ids=(), E=0, EW=1, SN=4):
+                 Dd=0, Wobs=1, mask_ids=(), E=0, EW=1, SN=4, in_graph_suffix=False):
         self.m, self.T, self.B = m, T, B
         # record sequence id lives on the device so a captured graph honours per-request seeds (T27 BUG-001)
         self.uid_t = torch.full((B,), int(uid), dtype=torch.long, device=DEV)
@@ -170,6 +170,9 @@ class SpecEngine:
         for l, mp in enumerate(self.esrc):
             for dd, row in mp.items():
                 self.esrc_dense[l, dd] = row
+        self.gsuf = bool(in_graph_suffix and C and B == 1 and CUDA)
+        self.histlen = 16384
+        self.hist = torch.zeros(self.histlen, dtype=torch.long, device=DEV) if self.gsuf else None
         self.keepz = bool(E)  # OnlineTree sets it on echo-free shapes too, so a switch hands fresh logits over
         self.zfrom = None  # engine whose last pass's logits feed this engine's next echo fill (set by OnlineTree)
         self.zleaf = None
@@ -296,6 +299,38 @@ class SpecEngine:
         if sibs is not None:
             self.tok[:, self.sib_rows[0]:self.sib_rows[0] + len(self.sib_rows)] = sibs.reshape(self.B, -1)
 
+    def _suffix_body(self, em, lens0, alen):
+        """in-graph whole-context suffix lookup for batch 1.  The host dictionary version is exact but forces a
+        Python/CPU proposal update between replays; this scans at most 16k positions x SN tokens on GPU, which is
+        tiny next to a large-model pass and is captured in the same CUDA graph."""
+        H, C = self.histlen, self.C
+        j = torch.arange(self.ML, device=DEV)
+        validw = j < alen[0].long()
+        pos = (lens0[0].long() + 1 + j).clamp(0, H - 1)
+        old = self.hist[pos]
+        new = torch.where(validw, em[0], old)
+        self.hist[pos] = new
+        Lroot = lens0[0].long() + alen[0].long()  # absolute position of the next root token
+        Lcur = Lroot + 1                          # committed tokens occupy [0, Lcur)
+        ep = torch.arange(H, device=DEV)
+        coff = torch.arange(C, device=DEV)
+        best = torch.zeros(C, dtype=torch.long, device=DEV)
+        for n in range(1, self.SN + 1):
+            off = torch.arange(n, device=DEV)
+            tpos = (Lroot - n + 1 + off).clamp(0, H - 1)
+            target = self.hist[tpos]
+            spos = (ep[:, None] - n + off[None, :]).clamp(0, H - 1)
+            cand = self.hist[spos]
+            match = (cand == target[None, :]).all(1)
+            ok = match & (ep >= n) & (ep < Lcur) & (Lroot - n + 1 >= 0)
+            anyok = ok.any()
+            eend = torch.where(ok, ep, torch.zeros_like(ep)).max()
+            period = (Lcur - eend).clamp(min=1)
+            prop = self.hist[(eend + coff % period).clamp(0, H - 1)]
+            best = torch.where(anyok, prop, best)
+        s0 = self.suf_rows[0]
+        self.tok[0, s0:s0 + C] = best
+
     def _echo_body(self, z, leaf, lens0, alen):
         """in-graph echo fill: the source row is tensor-selected from this pass's tree, so next-pass echo drafting
         costs no host synchronisation or eager launch stream (the original lane-I1 bottleneck)."""
@@ -376,6 +411,8 @@ class SpecEngine:
             self.tok[:, jr[0]:jr[0] + self.J] = torch.where(ok_, jp.gather(1, src.clamp(max=self.J - 1)), 0)
         self.lens.add_(alen)
         self.tok[:, 0] = bonus
+        if self.gsuf:
+            self._suffix_body(em, lens0, alen)
         if self.E and CUDA:
             self._echo_body(z, leaf, lens0, alen)
 
@@ -473,11 +510,15 @@ class SpecEngine:
         self.out = [int(t0)]
         self.suf = Suffix(self.SN)
         self.suf.extend(list(prompt) + self.out)
+        if self.gsuf:
+            self.hist.zero_()
+            pp = torch.tensor(list(prompt) + self.out, dtype=torch.long, device=DEV)
+            self.hist[:pp.numel()] = pp
         self._fill_suffix()
         self._fill_echo()
 
     def _fill_suffix(self):
-        if not self.C:
+        if not self.C or (self.gsuf and CUDA and self.graph is not None):
             return
         prop, n = self.suf.propose(self.C)
         row = np.zeros(self.C, dtype=np.int64)
@@ -552,7 +593,8 @@ class SpecEngine:
             if on_tokens:
                 on_tokens(e)
             self.out += e
-            self.suf.extend(e)
+            if not self.gsuf:
+                self.suf.extend(e)
             self._fill_suffix()
             self._fill_echo()
             passes += 1
