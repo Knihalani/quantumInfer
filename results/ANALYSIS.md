@@ -2,7 +2,7 @@
 
 ## Measured quantumInfer results
 
-All quantumInfer numbers are target-measured decode results: proposals only affect speed, while every emitted token is measured by the target model at its own prefix on Modal, FP8 checkpoint, 8x NVIDIA B300, tensor parallelism + expert relayout, CUDA graph replay, greedy decoding, short prompts, 128-256 generated tokens. They are single-user research-engine numbers, not continuous-batching serving numbers.
+All quantumInfer numbers are target-measured decode results: proposals only affect speed, while every emitted token is measured by the target model at its own prefix. Measurements use the FP8 checkpoint on Modal, 8x NVIDIA B300, tensor parallelism plus expert relayout, CUDA graph replay, greedy decoding, and 128-256 generated tokens. They are single-user research-engine numbers, not continuous-batching serving numbers.
 
 | configuration | code tok/s | code tokens/pass | chat tok/s | chat tokens/pass |
 |---|---:|---:|---:|---:|
@@ -14,7 +14,6 @@ All quantumInfer numbers are target-measured decode results: proposals only affe
 | bounded online tree before rank-consistency fix, 8x B300 | 78.9 | 2.93 | 88.6 | 3.31 |
 | fixed bounded online tree, 8x B300, adaptive C8/C32 + echo/no-echo | 139.2 | 5.20 | 91.1 | 3.36 |
 | final repeated, 8x B300, D3/C32, fused router | 144.6 | 5.20 | 94.2 | 3.40 |
-| non-degenerate text, 8x B300, D3/C32/W1 | WikiText 91.1; Shakespeare 68.1 | 3.40; 2.52 | - | - |
 | repeat-loop case, 8x B300, D3/C32/W3 | 265.4 | 9.81 | 95.9 | 3.59 |
 
 The final authoritative repeated benchmark is `res_glm_final_c32_b300.json`: code 144.6 tok/s at 5.20 target-verified tokens/pass; chat 94.2 tok/s at 3.40 tokens/pass; zero runtime errors over three timed repetitions per case.
@@ -22,6 +21,15 @@ The final authoritative repeated benchmark is `res_glm_final_c32_b300.json`: cod
 ### Direct-decode control and shape search
 
 A same-model control with no speculative rows ran at 53.9 tok/s code and 53.7 tok/s chat on 8x B300. In the final shape-search job, D3/C32 ran 93.2/104.8 tok/s, D3/C48 86.3/100.2, and hybrid echo variants were slower (78.9-88.6 code, 77.3-82.8 chat). These shape-search numbers are 128-token single-pass sweep measurements and are not directly comparable to the authoritative 256-token repeated benchmark above.
+
+### Non-degenerate long-context text controls
+
+512-token continuation prompts, 256 generated tokens, D3/C32/W1:
+
+| prompt source | tok/s | target-verified tokens/pass | tail periodicity |
+|---|---:|---:|---:|
+| WikiText | 91.1 | 3.40 | 0.04 |
+| Shakespeare | 68.1 | 2.52 | 0.04 |
 
 ### Repeat-loop caveat
 
