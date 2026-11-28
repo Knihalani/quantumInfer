@@ -22,6 +22,16 @@ The engine combines target-exact speculative verification, multi-token predictio
 
 See `results/ANALYSIS.md` for controls, competitor context, caveats, and the full artifact list.
 
+## npm installer CLI
+
+The npm package is a source installer/CLI wrapper, not a JavaScript reimplementation:
+
+```bash
+npx quantuminfer quickstart
+npx quantuminfer install
+cd quantumInfer/p27
+```
+
 ## Run on Modal
 
 Store the Hugging Face cache in a Modal volume named `qllm-big-vol` mounted at `/vol`, with GLM-5.3 present under HF's standard cache layout. Then:
