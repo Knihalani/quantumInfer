@@ -139,26 +139,33 @@ class QuantumSpeculator(MTPSpeculator):
             oldlen = self.prev_len[idx]
             shift = (cur - oldlen).clamp(0, K - 1)
             src = self.pos_arange[:outer_k].unsqueeze(0) + shift.unsqueeze(1)
-            valid = (src < K) & (shift.unsqueeze(1) > 0)
+            valid_draft = (src < K) & (shift.unsqueeze(1) > 0)
+            valid_meas = (src <= K) & (shift.unsqueeze(1) > 0)
             old_draft = self.prev_drafts[idx]
             jac = torch.gather(old_draft, 1, src.clamp(max=K - 1))
+            live = valid_draft
             if self.use_measurements:
                 # Rejected-position target measurements are stronger than old draft
                 # tokens: they already include target-model corrections near the fixed point.
                 old_meas = self.measurements[idx]
                 jac_meas = torch.gather(old_meas, 1, src.clamp(max=K))
-                use_meas = valid & (jac_meas >= 0)
+                use_meas = valid_meas & (jac_meas >= 0)
                 jac = torch.where(use_meas, jac_meas, jac)
+                live = use_meas | (valid_draft & ~use_meas)
             # Fixed-point history is most useful beyond the learned MTP prefix. It only
             # overwrites suffix slots where it actually has a live retrospective guess.
             tail = slice(max(mtp_k, 1), outer_k)
-            ok = valid[:, tail] & (jac[:, tail] >= 0)
+            ok = live[:, tail] & (jac[:, tail] >= 0)
             drafts[:, tail] = torch.where(ok, jac[:, tail], drafts[:, tail])
             self.draft_token_confidence_probs[idx, tail] = torch.where(
                 ok, torch.full_like(self.draft_token_confidence_probs[idx, tail], 0.35),
                 self.draft_token_confidence_probs[idx, tail])
         self.prev_drafts[idx, :outer_k] = drafts[:, :outer_k]
         self.prev_len[idx] = self.req_states.total_len.gpu[idx].long()
+        if self.use_measurements:
+            # Measurements belong to one verification epoch. Positions trimmed by
+            # adaptive verification must not reappear later as stale fixed-point guesses.
+            self.measurements.fill_(-1)
         return drafts
 
 
