@@ -26,7 +26,7 @@ image = (
     .add_local_dir(HERE, "/root/p27", ignore=["*.json", "*.log", "__pycache__", "*.txt", "logs", "out", "recipes",
                                                "*.md"])
 )
-app = modal.App("qllm-p27-r8", image=image)
+app = modal.App("qllm-p27-r11", image=image)
 wvol = modal.Volume.from_name("qllm-big-vol")
 rvol = modal.Volume.from_name("qllm-p27-vol", create_if_missing=True)
 VOLS = {"/vol": wvol, "/rvol": rvol}

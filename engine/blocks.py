@@ -125,6 +125,7 @@ def rms(x, w, eps, offset):
 
 MOE_GROUPED = True  # bf16 fused experts on CUDA: grouped Triton GEMM (kernels.moe_bf16_gemm)
 MOE_FUSED_EPI = True  # grouped path: silu*up fused into the gate_up GEMM epilogue + one-kernel weighted combine
+MOE_ROUTER_FUSED = True  # grouped path: softmax/sigmoid + bias + top-k + renorm in one kernel (kernels.moe_router)
 
 class Rope:
     """Non-interleaved (rotate_half) RoPE on the first `rot` dims of each head; text-only mRoPE (t = h = w
@@ -1139,14 +1140,18 @@ class MoEFused:
 
     def __call__(self, x):
         lg = F.linear(x, self.rw.to(x.dtype)).float()
-        sc = torch.sigmoid(lg) if self.sig else torch.softmax(lg, -1)
-        ti = (sc + self.rb if self.rb is not None else sc).topk(self.k, -1).indices
-        w = sc.gather(1, ti)
-        if self.norm:
-            w = w / w.sum(-1, keepdim=True)
         cap = x.is_cuda and torch.cuda.is_current_stream_capturing()
         grouped = (MOE_GROUPED and x.is_cuda and torch.is_tensor(self.gu) and x.dtype == self.gu.dtype == BF
-                   and (cap or 2 < ti.shape[0] <= 512))  # eager 1-2 rows: gather is fewer launches
+                   and (cap or 2 < x.shape[0] <= 512))  # eager 1-2 rows: gather is fewer launches
+        if grouped and MOE_ROUTER_FUSED and lg.shape[-1] <= 1024:
+            from kernels import moe_router
+            ti, w = moe_router(lg, self.k, self.sig, self.rb, self.norm)
+        else:
+            sc = torch.sigmoid(lg) if self.sig else torch.softmax(lg, -1)
+            ti = (sc + self.rb if self.rb is not None else sc).topk(self.k, -1).indices
+            w = sc.gather(1, ti)
+            if self.norm:
+                w = w / w.sum(-1, keepdim=True)
         if grouped and MOE_FUSED_EPI and not self.clamp and x.shape[-1] == self.dn.shape[1]:
             return self._grouped_final(x, ti, w)
         if grouped:

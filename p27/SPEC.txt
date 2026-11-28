@@ -1,0 +1,66 @@
+LANE P27 - parallelism, MoE / MLA / KDA / MXFP4 blocks, scale ladder.  Written 09:15 UTC 2026-11-28, before any
+measurement.  Definition: gpu/BENCH27_SPEC.md (incl. "Model set replaced with current models", ~09:05) + BENCH_SPEC.md
+schema.  Supersedes the Qwen3.5-122B / 397B / Kimi-K2 ladder of the original P27 brief.
+
+MODELS AND HARDWARE (same hardware for every engine, recorded per result with torch.cuda.get_device_name)
+  headline  moonshotai/Kimi-K3.1-Pro rev 80aff651e9b2d2f5b9f70f92a0a7a77054418e16 (1.56 TB, remote config only)
+            8xB300 in one Modal container if offered; else 2 clustered Modal containers of 8xB200 (16 GPUs).
+            8xB200 (1.54 TB HBM) and 8xH200 (1.13 TB) cannot hold the 1.56 TB checkpoint at all -> not options.
+  second    MiniMaxAI/MiniMax-M3.1-Flash rev ce7f4df8 (252 GB) on 4 or 8 x H100 - only if the headline is done.
+  Weights   Modal volume qllm-big-vol (v2), HF_HOME=/vol/hf, pinned revisions (modal_dl.py).  Text-only: every engine
+            may skip the vision tower and says whether it did.
+
+WHAT "EXACT" MEANS FOR KIMI-K3.1-PRO
+  - Reference computation = the K3 reference modeling (moonshotai/Kimi-K3 rev 9f62e4e9 modeling_kimi_linear.py, the
+    file tiny-random/kimi-k3.1-pro pins; K3.1-Pro itself ships no modeling code), on dequantised weights, in fp32.
+  - MXFP4 routed experts (compressed-tensors "mxfp4-pack-quantized", group 32, E8M0 uint8 scales): every value is
+    e2m1 x 2^(s-127), which is EXACTLY representable in bf16 and fp32.  Our engine and the reference use the same
+    decoded values bit for bit; no activation quantisation anywhere (the config has input_activations: null).
+  - DSA (top-2048 indexer on the 24 MLA layers): the HF reference has no DSA operator and runs dense MLA; vLLM's
+    K3.1 build runs the indexer.  For contexts <= 2048 tokens top-2048 selects every key, so DSA == dense MLA
+    exactly.  Our engine follows the reference (dense MLA) at every length; cells with context > 2048 (TTFT 8k/32k,
+    long-context) are labelled "dense MLA (HF reference semantics)", and the competitor's DSA there is a different
+    (sparse) computation.  If time allows an exact indexer path is added and certified separately.
+  - Certificate: every certified greedy stream is teacher-forced through the fp32 reference; a token more than 0.5
+    below the fp32 argmax is a failure.  T=1: the 23-bit measurement record (gpu/engine/record.py) + same check.
+    At 2.8T the reference is layer-streamed: weights stay in their published packed form; each layer is
+    instantiated as the HF fp32 module (experts dequantised on demand, only those routed), run on all certified
+    sequences at once, freed.  KDA recurrence in fp32 (fla naive recurrent form, no tf32).  Exactly what was
+    certified (#streams, #positions) is listed in FINDINGS.txt.
+
+ENGINE (one model-agnostic engine; nothing branches on a model name)
+  Blocks added (registered into the core registry gpu/engine/blocks.py REGISTRY from this directory until S27
+  exposes a plugin hook; declared from config.json by an adapter extension):
+    kda        Kimi Delta Attention: per-channel decay, short convs on q/k/v, l2-norm q/k, fp32 state, gated
+               RMSNorm out; tree verify by per-path state walks (same mechanism as gdn), commit re-walk.
+    mla        multi-head latent attention, absorbed form; KV cache = compressed latent (kv_lora_rank) + rope part
+               per token; optional output gate; NoPE / RoPE / YaRN.
+    moe        routed + shared experts, sigmoid/softmax router, correction bias, group-limited top-k, renormalise,
+               routed scaling, optional latent projection (down -> experts -> norm -> up); capacity-free exact
+               dispatch (every routed (token, expert) pair is computed, no drops).
+    attn_res   block attention-residual wiring (Kimi AttnRes) as a generic residual scheme.
+    quant      weight codecs: mxfp4 (e2m1 + e8m0 group 32), block fp8 (e4m3 + 128x128 fp32 scale); GEMMs
+               decode in registers, exact.
+  Parallelism (generic, torch.distributed NCCL, SPMD ranks with identical host loops):
+    TP   heads / channels sharded per block by a per-block shard rule; one all-reduce per mixer and per MLP;
+         vocab-sharded lm_head + all-gather of logits (so the record sampler / speculation are unchanged).
+    EP   routed experts partitioned across ranks; each rank computes its experts for all rows; the combine is the
+         same all-reduce as TP (no all-to-all at decode batch sizes).
+    PP   contiguous layer stages, hidden passed with NCCL send/recv; used multi-node.
+    CUDA graphs: one graph per decode / verify step per rank, NCCL collectives captured inside.
+  Features that must keep working under parallelism: exact speculation + record (S27 SpecEngine), batching
+  (B27), shared prompt / merged worlds, lossless weights (the packed checkpoint codes are the resident format).
+
+CELLS (BENCH27 cells that make sense at scale), held-out prompts
+  1 single user greedy: code, chat, wikitext@512 (+ @8192 if time); 256 new; decode tok/s
+  2 single user T=1: chat + held-out prompts, 256 new
+  3 batched T=1: B in {1, 8, 32, 64, 128} as far as fits; random 32-token prompts (seeded); 128 new
+  4 shared prompt: N in {32, 128} samples of one random 1000-token prompt, 64 new, T=1, total tok/s incl. prefill
+  6 TTFT: fresh 8192 / 32768-token prompts, median of >= 5
+  Competitors: vLLM >= 0.35 nightly image from the recipe (vllm/vllm-openai:kimi-k31*), baseline TP8 and the
+  recipe's AgentX presets (TP8 + DCP8 + DSpark draft Inferact/Kimi-K3.1-Pro-DSpark, + EP8); SGLang cookbook config
+  if an image with K3.1 support exists.  Memory settings recorded.  Streams saved.
+  Replication: at 8-GPU scale 1 container x 3 runs (labelled), 2 containers if budget allows.
+  Containers: at most 1 multi-GPU container at a time + at most 1 single-GPU dev container (+ CPU downloaders).
+
+DELIVERABLES  final_k31.json (+ final_minimax.json if run), FINDINGS.txt, STATUS.txt; files < 5 MB.

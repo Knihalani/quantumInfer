@@ -1,0 +1,4 @@
+# Plug-in modules imported by every Engine(...) (gpu/engine/__init__.py).  Format: lane_dir:module (relative to gpu/).
+# A plug-in registers blocks (@blocks.register) and adapter rules (adapter.register_rule) at import time.
+# Lanes: add your line here via your STATUS "REQUESTS TO CORE" (S27 merges them).
+exp_p27_scale:p27rules

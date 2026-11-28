@@ -1,0 +1,208 @@
+gpu/engine/ -- THE ENGINE CORE (owner: lane S27).  API v0.1, published 2026-11-28 ~09:05 UTC.  Stable names are marked
+[STABLE]; anything else may still move (changes are logged at the end of this file).  Never fork these files: plug in
+from your own lane directory through the registries below.  Requests to S27: write them in your STATUS.txt under
+"REQUESTS TO CORE" (P27 already does) -- S27 reads them.
+
+FILES
+  adapter.py   HF config.json + safetensors index -> spec (dict).  FAMILY table = facts not in config.json (data only).
+  blocks.py    block registry (REGISTRY, @register(name)) + generic blocks: "attn", "gdn", "dense_glu"; rms(); Rope.
+  ctx.py       TreeShape (static token tree), RowCtx (what a block sees for one call), chain(n).
+  model.py     Model (decoder assembled from spec + registry), MTPHead.
+  kernels.py   gdn_paths (gated delta rule along token paths: tree verify / commit / decode), tree_attn_merge.
+  record.py    23-bit measurement-record sampler (copy of exp_x1/record.py; gumbel_argmax, gumbel_ref).
+  spec.py      SpecEngine: exact speculative decoding (MTP chain + whole-context suffix chain, tree verify, one CUDA
+               graph per pass), Suffix index.
+  __init__.py  Engine(model_path, **features): the one entry point; FEATURES registry.
+Import convention: put gpu/engine on sys.path (the Modal images mount it at /root/engine) and `import model, blocks`.
+
+1. ENTRY POINT [STABLE]
+  from __init__ import Engine            (or: sys.path.insert(0, ".../gpu/engine"); import engine as E)
+  eng = Engine(model_path, B=1, smax=8192, spec=True | {...}, precision="bf16" | "f32a", mask_ids=(), **features)
+  eng.generate(prompt_ids, n_out, T=0.0) -> {"out": [...], "decode_tok_s", "tok_per_pass", ...}
+  features: keyword -> options dict (or True).  Each key must be registered in FEATURES (see 5).  Built-in keys:
+    spec={"D": mtp_depth, "C": suffix_chain_len}   (default rule: D=3 if the model has an MTP head, C=8)
+  The model is ALWAYS built by the adapter; nothing anywhere may branch on a model name.
+
+2. SPEC (adapter.build_spec(path) -> (spec, WeightIndex)) [STABLE keys]
+  spec = {"d", "vocab", "eps", "norm_offset", "rope": {"theta", "rot", "hd"}, "prefix", "embed", "head",
+          "final_norm", "model_type", "max_pos",
+          "layers": [{"prefix", "norm1", "norm2", "mixer": {"type": <block name>, ...}, "mlp": {"type": ..., ...}}],
+          "mtp": {"fc", "norm_emb", "norm_hid", "norm", "layers": [same layer dicts]}  (only if the model has one)}
+  Layer mixer type is inferred from the weight names (linear_attn.* -> "gdn", self_attn.* -> "attn"); MLP from
+  mlp.gate_proj (dense) -- MoE raises NotImplementedError until P27 registers a "moe" block and extends
+  adapter._mlp_spec (P27: add your inference rule in YOUR file and call adapter.register_rule(fn) -- see 6).
+  WeightIndex.get(name, device="cuda") -> tensor;  .has(name);  .map (name -> shard file).
+  Sharded load [STABLE signature, implemented]: WeightIndex.get(name, shard=(dim, rank, world)) returns the rank's
+  contiguous slice along dim (safetensors get_slice: only that slice is read).
+
+3. BLOCK INTERFACE [STABLE]
+  A block = one reusable layer type, written once:
+    @blocks.register("myblock")
+    class MyBlock:
+        def __init__(self, s, W, g):     # s = its spec dict, W = WeightIndex, g = {"eps", "norm_offset", "tp": ...}
+        def alloc(self, B, smax):        # allocate ALL per-user state (KV, recurrent, conv...); B users, smax pos.
+        def reset(self, b=None):         # zero user b's (or all) recurrent state in place (never reallocate:
+                                         # CUDA graphs hold pointers)
+        def state_bytes(self) -> int
+        def weights(self) -> dict        # ATTRIBUTE NAME -> weight (tensor or coded weight); weight-code
+                                         # features replace them with setattr(blk, name, coded)
+        def prefill(self, x, ctx) -> y   # x (T, d) contiguous rows of ONE user ctx.b at positions ctx.pos0..;
+                                         # updates committed state
+        def tree(self, x, ctx) -> y      # x (B*N, d) token-tree rows; must NOT change committed state (stash what
+                                         # commit needs on self; tensors allocated here live in the graph pool)
+        def commit(self, ctx)            # commit the accepted root path of the LAST tree() call
+        # row ops (B27 R2/R4):
+        def copy_rows(self, src, dst, n=None)   # fork users/worlds src -> dst (index tensors or ints)
+        def reset_rows(self, rows)
+        def fixed_bytes(self) -> int    # per-user state independent of context (recurrent + conv state)
+        def kv_bytes_per_token(self) -> int
+  Multi-row decode (B27 R1): tree() already takes B users x N rows; one CUDA graph per (B, TreeShape) bucket.
+  Shared-prefix attention (B27 R3): register your cascade attention as its own block (e.g. "attn_cascade") with
+  @blocks.register and route layers to it with adapter.register_rule -- no core edit; the RowCtx can carry extra
+  fields (ctx.__dict__ is open) such as a prefix-cache handle.
+  MLP blocks are plain callables y = blk(x) (row-wise, stateless) with .weights().
+  Residual structure (generic, model.Layer): x += mixer(rms(x, norm1)); x += mlp(rms(x, norm2)).
+  Rules: no host syncs and no data-dependent shapes inside tree()/commit() (they run inside one CUDA graph);
+  positions come from ctx.pos; the committed length lives in ctx.lens (owned by the caller, not the block).
+
+4. RowCtx FIELDS [STABLE]
+  prefill: ctx.mode="prefill", ctx.b, ctx.pos0
+  tree:    ctx.mode="tree", B, N, lens (B,) int32 committed length (= position of row 0), shape (TreeShape),
+           par (B,N) int32 parent row (-1 root), pos (B,N) long absolute positions (= lens + depth), maxd,
+           paths (B,N,MAXL) int32 root..node row indices (padded with the node), plen (B,N) int32 path lengths,
+           orow (B,N) int32, cidx_for(K) -> (N,K) conv-window indices into [conv_state (K-1) | tree rows (N)].
+  after acceptance (set by the caller via ctx.set_accept(leaf)):
+           leaf (B,) long deepest accepted row, acc_path (B,MAXL) int32 rows root..leaf (padded with leaf),
+           acc_len (B,) int32 = number of accepted rows (root included).
+  Attention commit writes KV of acc_path[j] at position lens+j for ALL j < MAXL (rows j >= acc_len are don't-care
+  slots beyond the committed length) -> keep smax >= max context + MAXL.
+  A plain decode step is a tree with N=1; an "append k rows" (chain verify, draft catch-up) is chain(k) + commit.
+
+  RECURRENT STATE ACROSS TREES (the open design problem; how the core solves it):  gdn tree() never materialises
+  per-node states: kernels.gdn_paths runs one program per (user, node, value head, value block), loads the committed
+  fp32 state block into registers and walks the node's root path (<= MAXL rows) -- every branch forks the state for
+  free in registers.  kernels.gdn_paths also takes a per-key-channel decay g (rows, HV, DK) -- the Kimi Delta
+  Attention form -- so a KDA block reuses it unchanged.  commit() re-walks the accepted path with STORE (one more state read+write, ~0.3 ms for
+  151 MB at 27B).  Conv state: windows gathered along the path (cidx).  Any recurrent block (Mamba etc.) can follow
+  the same pattern: tree = path walk from the committed state, commit = re-walk with store.
+
+5. FEATURES / PLUG-INS [STABLE registry, hooks may grow]
+  __init__.py: FEATURES = {}; @register_feature("name") def make(engine, **opts) -> object
+  Engine(..., name=opts) calls make(engine, **opts) after the model is built, in keyword order; the object may set:
+    .proposer   (for spec): callable(engine) -> list of (parent_row, token) extra rows   [planned v0.2]
+    .generate   replaces engine.generate for a workload (batched, shared prompt, worlds, branch and bound ...)
+    .serve_*    extra HTTP routes for server.py
+  Lanes register features from their own directories: Engine(path, extra_paths=[".../exp_b27_batch"],
+  plugins=["b27plug"], batched={...}) imports b27plug (which calls register_feature) before building.
+  WEIGHT CODES [implemented v0.2]: every block GEMM calls blocks.LINEAR(x, w).  w is a bf16 tensor (cuBLAS) or any
+  object with .lin(x) -> y and .nbytes() (a coded weight).  wcode.convert(model) swaps every eligible matrix
+  (block .weights() + LM head) for wcode.C12Weight (lossless 12-bit, O3's c12cu kernel), bit-exact decode verified
+  per matrix.  An fp8 / MXFP4 dequant-exact weight (P27) is the same: an object with .lin(x).  Blocks must call
+  LINEAR, never F.linear, for weights.
+
+6. PARALLELISM HOOKS (for P27) [STABLE names, single-GPU defaults]
+  g["tp"] = {"rank": 0, "world": 1, "group": None} is passed to every block constructor.  A sharded block loads its
+  slice with W.get(name, shard=(dim, rank, world)) and returns a PARTIAL output; model.Layer calls
+  blocks.ALLREDUCE(y, g) on mixer and MLP outputs (identity when world == 1).  Pipeline parallel: Model(...,
+  layers=range(a, b)) builds a stage [planned].  Expert parallel / MoE / MLA / fp8 blocks: P27 registers them with
+  @blocks.register and adds an adapter rule with adapter.register_rule(fn(tc, W, layer_prefix) -> mixer/mlp spec or
+  None) so a new family needs no core edit.
+
+7. SAMPLER [STABLE]
+  record.gumbel_argmax(z, rid, T): token = argmax(z/T + G(rid, v)), rid = seq*65536 + absolute position of the
+  token being sampled (23-bit uniform).  T=0 -> greedy argmax.  spec.measure(z, rid, T) wraps it.
+
+9. SERVER [implemented]
+  python gpu/engine/server.py --model <snapshot dir> --port 8000 --spec '{"D":3,"C":8}'
+  OpenAI-compatible /v1/models, /v1/completions, /v1/chat/completions (stream SSE or not), temperature (exact T via
+  the record; seed = record sequence id), max_tokens, stop, ignore_eos, chat_template_kwargs.  top_p != 1 / top_k
+  refused (400).  One request at a time; batched serving = a feature setting .serve_batch (B27).
+
+10. SPEED SWITCHES (all exact up to bf16 rounding order; reference paths kept for tests)
+  model.FUSED (default True): residual add + RMSNorm fused (kernels.rms_fused).  blocks.FUSED_GLUE (True): Triton
+  glue for tree rows (GDN conv window + SiLU, gates, gated norm; attention qk-norm + RoPE).  spec.COMPILE: torch.compile
+  mode for captured passes (None = eager kernels in the graph: RECOMMENDED; with the fused glue it is as fast
+  (27B plain 49.4 vs 49.8 tok/s) and bitwise reproducible, while "default" gave run-to-run different greedy
+  streams on 27B plain decode).  SpecEngine(dvocab=n): MTP
+  drafts from ids [0, n) only (proposer-side; verification always uses the full vocabulary).  SpecEngine(W=k): k-1
+  sibling rows per MTP depth (next-best record candidates) -- a TREE over the hybrid recurrent model.
+  ctx.lpaths / ctx.lplen: root->leaf branches; gdn tree = one program per branch emitting every node (EMIT).
+  blocks.PREFILL_GDN: "fla" (chunked WY, bf16 tensor-core products, fast) or "recurrent" (fp32 sequential walk of
+  kernels.gdn_paths over the prompt; slower, closer to the fp32 reference).
+
+10b. PRECISION [implemented v0.5]
+  blocks.set_precision("bf16" | "f32a") before Model(...).  "f32a" = fp32 activations everywhere with the published
+  bf16 weights: GEMMs split x = hi + lo (two bf16 rows) with fp32 accumulation and fp32 OUTPUT (torch >= 2.8
+  torch.mm(out_dtype=float32), else kernels.mm_f32out), fp32 KV cache (head-major), fp32 conv state, fp32 attention
+  (torch, TF32 off), recurrent fp32 prefill.  Purpose: match the fp32 reference where every bf16 engine flips
+  (certificate failures are intrinsic bf16 sensitivity, see S27 FINDINGS).  Coded weights (C12) are bf16-only.
+
+11. SPECULATION (spec.py) [STABLE names]
+  SpecEngine(model, D, W, C, J, T, uid, dvocab, draft=Model, Dd, Wobs): ONE static tree per instance:
+    root | MTP chain depth D (+ W-1 next-best record candidates per depth) | suffix chain C | Jacobi chain J |
+    draft-model chain Dd (any same-tokenizer model built by the engine, recurrent or not; drafting never mutates its
+    committed state).  .prepare(prompt) captures the graph; .generate(prompt, n, on_tokens, stop_ids).
+  OnlineTree(model, Ds, Ws, Cs, T, dvocab): THE GENERIC SHAPE RULE.  One graph per (D, W, C), each timed once at
+    capture (hardware calibration); per pass it learns p_d (MTP depth acceptance) and s_{d,k} (rank-k candidate
+    hits, observed counterfactually every pass) from the exact emitted tokens, and the suffix chain's gain; suffix
+    rows only when the lookup has a match; next shape = argmax E/t.  Engine(path, spec={"online": True, ...}).
+  Exactness never depends on any of this: every emitted token is the target's own record measurement.
+
+11b. AMPLITUDE ECHO (I1, spec option E / EW) [implemented]
+  SpecEngine(m, ..., E=depth, EW=width): an extra draft chain whose guesses cost NO model eval and NO training.
+  Between passes, the logits the verify pass just computed at every tree row (a graph-pool buffer on CUDA) are
+  re-measured under the UPCOMING positions' record field: the draft at echo depth d for absolute position
+  lens + d is argmax(z_hat/T + G(rid_{lens+d})), where z_hat is the logits row the last pass produced at position
+  lens + d - 1 (earliest row at that tree depth; it may sit past the accepted leaf, conditioned on a rejected
+  prefix -- still the best free estimate, the Jacobi premise).  Because the Gumbel field is deterministic, the
+  record noise is a known oracle: re-measuring z_hat under the future rid is the proposal that maximises
+  P(acceptance) under a point-estimate posterior on the target logits -- amplitude-amplification-style
+  reweighting of the record field.  EW-1 siblings per depth take the next-best scores (Grover-style
+  multi-candidate verification).  Beyond a covered position (first passes / shallow trees) the T>0 guess falls
+  back to the pure-field maximum and T=0 to token 0 -- always harmless: verification is unchanged, every
+  emitted token is the target's own record measurement, so the stream is token-identical to E=0 (up to the
+  documented bf16 near-tie sensitivity of the larger row batch).
+  Use: Engine(path, spec={"D": 3, "C": 8, "E": 8, "EW": 3}); also composes through OnlineTree (spec={"online":
+  True, "E": ..., "EW": ...}) -- every shape carries its own echo chain.
+  CPU measurements (tiny zoo, f32a, gpu/exp_i1_echo/test_echo.py, mean over 3 seeds x {random, repeated} prompts
+  x {T=0, T=0.7}, spec {"D":3,"C":8} vs +"E":8,"EW":3):
+    llama   tok_per_pass 1.112 -> 1.185 (+6.5%), all 12 streams token-identical under f32a
+    qwen3_5 tok_per_pass 1.000 -> 1.003 (+0.3%), all 12 streams token-identical under f32a
+  Caveat: on CPU the extra tree rows cost serial compute (decode tok/s falls); the feature targets the
+  weight-pass metric (tok_per_pass), which is the GPU regime where tree rows ride the same pass.  The estimate
+  is free and model-agnostic; on real weights, where logits drift slowly across adjacent positions,
+  acceptance is expected to be far higher than on the random-weight zoo.
+
+CHANGELOG
+  v0.11 ...  I1 amplitude echo: SpecEngine/OnlineTree E (depth) + EW (width) spec options; lagged target logits
+             re-measured under the upcoming record field (see 11b).  rows_for + suf_rows index fixes.
+  v0.1 09:05  first publication.
+  v0.10 10:40 P27 "REQUESTS TO CORE": R1 W.get() default device = cuda:{current_device()} (per rank); R2
+              Model.logits_hook = fn(h, head) (vocab-sharded head + all-gather) and Model.stack_hook =
+              fn(model, x, ctx, fn) -> (pre-norm x, final-normed h) (residual schemes); R3 blocks.CAT_ROWS(list) for
+              every fused projection (tensors -> torch.cat; coded weights -> type(w).cat_rows(list), replaceable);
+              R4 RowCtx.scratch = {} per forward for cross-layer plug-in state; R5 blocks.ALLREDUCE (since v0.2).
+  v0.9 10:20  OnlineTree times every shape at several committed lengths (t(c, L), interpolated; no long prefill
+              needed) so long contexts pick cheaper trees; PLUGINS.txt (lane_dir:module lines imported by every
+              Engine -> plug-in blocks/rules reachable from THE entry point, T27 BUG-015); NoPE layers
+              (no_rope_layers / no_rope_layer_interval, T27 BUG-016); fp32 attention query blocks of 16/32 rows.
+  v0.8 10:05  CPU PATH: dev.py (DEV/CUDA/sync); every Triton kernel has a torch reference fallback on CPU tensors
+              (gdn_paths, gated_rms, record sampler via gumbel_ref), attention uses the torch path, no CUDA graphs,
+              triton import optional.  exp_s27_single/cpu_test.py: tiny random qwen3_5 / qwen3 / llama / qwen2 /
+              mistral(sliding window) -> engine prefill vs HF fp32, tree vs prefill, plain + suffix-spec streams vs HF
+              teacher-forced (greedy and T=1 record): all PASS on CPU.  Engine(precision=, mask_ids=), server
+              --precision.
+  v0.7 09:50  adapter: weight-COVERAGE check (any checkpoint weight of the text stack that no block reads ->
+              NotImplementedError, never silent), config guards (softcapping, multipliers, unknown activations),
+              q/k/v/o biases, HF RoPE variants via transformers' ROPE_INIT_FUNCTIONS (llama3/yarn/linear/...),
+              GeLU-tanh GLU; plug-in blocks may declare spec["names"] for the coverage check.  SpecEngine/OnlineTree
+              mask_ids= (banned ids, e.g. stop tokens under min_tokens; target AND proposers).  wcode refuses
+              non-sm_90 GPUs (NotImplementedError).
+  v0.6 09:45  kernels.split_hilo (one-kernel hi/lo split for f32a GEMMs); OnlineTree: Ds up to 8, suffix value per
+              (C, match length) with exploration; T27 BUG-001/002/003 fixes (uid_t, sliding window, spec=True).
+  v0.5 09:38  precision modes (set_precision), ROUND-generic glue kernels, TreeShape.anc, wcode decode_rows.
+  v0.4 09:28  OnlineTree, draft-model chain (draft=, Dd=), PREFILL_GDN, Engine/Server prepare(); server default
+              spec = online rule.  C12 decode_frag fix (wcode verify now passes).
+  v0.3 09:20  FUSED / FUSED_GLUE / COMPILE switches, W siblings, dvocab, AdaptiveSpec (online depth rule), lpaths.
+  v0.2 09:20  weights() keys are attribute names; blocks.LINEAR hook + wcode.py (C12) implemented; gdn_paths takes
+              vector (KDA) decay; adapter.register_rule; W.get(shard=...); blocks.ALLREDUCE; server.py; reset().

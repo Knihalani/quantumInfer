@@ -599,7 +599,8 @@ def attnhl_cache_partials(q, kh, kl, vh, vl, lens, B, N, nh, nkv, hd, sm_scale, 
     return M, Lb, A
 
 
-MOE_TILE = [32, 128, 4]  # grouped expert GEMM (BN, BK, num_warps)
+MOE_TILE = [32, 128, 4, 3]  # grouped expert GEMM (BN, BK, num_warps, num_stages): gate/up (GLU) GEMM
+MOE_TILE_DN = None  # second (down) GEMM; None = MOE_TILE
 
 
 MOE_ALIGN_FUSED = True  # one-kernel dispatch on CUDA (the torch path is ~20 small launches per MoE layer)
@@ -661,6 +662,50 @@ def moe_align(ti, E, BM):
                            QB=16 if PB >= 1024 else 32, SB=256, num_warps=8 if PB >= 512 else 4)
         return pair_row, blk_exp, pair_of
     return moe_align_torch(ti, E, BM)
+
+
+if HAVE_TRITON:
+    @triton.jit
+    def _router_k(LG, RB, TI, WT, E, K: tl.constexpr, BE: tl.constexpr, BK: tl.constexpr, SIG: tl.constexpr,
+                  HAS_B: tl.constexpr, NORM: tl.constexpr, SCALE: tl.constexpr = 1.0):
+        r = tl.program_id(0).to(tl.int64)
+        e = tl.arange(0, BE)
+        em = e < E
+        x = tl.load(LG + r * E + e, mask=em, other=-float("inf"))
+        if SIG:
+            p = tl.math.div_rn(1.0, 1.0 + libdevice.exp(-x))
+        else:
+            ex = libdevice.exp(x - tl.max(x, 0))
+            p = tl.math.div_rn(ex, tl.sum(tl.where(em, ex, 0.0), 0))
+        p = tl.where(em, p, 0.0)
+        sc = p + tl.load(RB + e, mask=em, other=0.0) if HAS_B else p
+        sc = tl.where(em, sc, -float("inf"))
+        kk = tl.arange(0, BK)
+        ti = tl.zeros([BK], tl.int64)
+        w = tl.zeros([BK], tl.float32)
+        for j in tl.static_range(K):  # descending, ties -> lowest expert id (row-independent)
+            mx = tl.max(sc, 0)
+            i = tl.min(tl.where(sc == mx, e, BE), 0)
+            ti = tl.where(kk == j, i.to(tl.int64), ti)
+            w = tl.where(kk == j, tl.sum(tl.where(e == i, p, 0.0), 0), w)
+            sc = tl.where(e == i, -float("inf"), sc)
+        if NORM:
+            w = tl.math.div_rn(w, tl.sum(w, 0))
+        w = w * SCALE
+        tl.store(TI + r * K + kk, ti, mask=kk < K)
+        tl.store(WT + r * K + kk, w, mask=kk < K)
+
+
+def moe_router(lg, k, sig=False, rb=None, norm=True, scale=1.0):
+    """fp32 router logits (R, E) -> (top-k expert ids (R, k) long, weights (R, k) fp32) in one kernel: softmax or
+    sigmoid, + choice-only correction bias, top-k, optional renorm (MoEFused.__call__ routing)."""
+    R, E = lg.shape
+    ti = torch.empty(R, k, dtype=torch.long, device=lg.device)
+    w = torch.empty(R, k, dtype=torch.float32, device=lg.device)
+    _router_k[(R,)](lg.contiguous(), rb if rb is not None else lg, ti, w, E, K=k, BE=triton.next_power_of_2(E),
+                    BK=max(2, triton.next_power_of_2(k)), SIG=sig, HAS_B=rb is not None, NORM=norm,
+                    SCALE=scale, num_warps=4 if E > 256 else 2)
+    return ti, w
 
 
 def moe_align_torch(ti, E, BM):
@@ -772,16 +817,17 @@ def moe_combine(y, pair_of, w, final=False, rs=1.0, sh=None, gl=None):
     return out
 
 
-def moe_bf16_gemm(a, w, pair_row, blk_exp, BM, slot_rows=False, BN=None, BK=None, nw=None, glu=False):
+def moe_bf16_gemm(a, w, pair_row, blk_exp, BM, slot_rows=False, BN=None, BK=None, nw=None, glu=False, ns=None):
     """a (R or P_pad, K) bf16; w (E, N, K) bf16 -> C (P_pad, N) bf16 (padding slots unwritten).
     glu: w rows are [gate | up] halves, C = silu(gate) * up (P_pad, N/2)."""
     P = pair_row.shape[0]
     E, N, K = w.shape
     if glu:
         N //= 2
-    BN, BK, nw = BN or MOE_TILE[0], BK or MOE_TILE[1], nw or MOE_TILE[2]
+    t = MOE_TILE_DN if slot_rows and MOE_TILE_DN else MOE_TILE
+    BN, BK, nw, ns = BN or t[0], BK or t[1], nw or t[2], ns or (t[3] if len(t) > 3 else 3)
     c = torch.empty(P, N, dtype=torch.bfloat16, device=a.device)
     _moe_bf16_k[(P // BM, triton.cdiv(N, BN))](a, w, c, pair_row, blk_exp, N, K, a.stride(0), w.stride(0),
                                                 w.stride(1), c.stride(0), BM=BM, BN=BN, BK=BK,
-                                                SLOT_ROWS=slot_rows, GLU=glu, num_warps=nw)
+                                                SLOT_ROWS=slot_rows, GLU=glu, num_warps=nw, num_stages=ns)
     return c

@@ -5,7 +5,7 @@ import torch
 SNAP = "/vol/hf/hub/models--zai-org--GLM-5.3/snapshots/ba32f8c19c8738e2c57c71798c601d477a7bf844"
 
 
-def main(rank=0, world=1, model=SNAP, fast=True, ar32=True, fp8a8=False, shapes=None, n=128, reps=1):
+def main(rank=0, world=1, model=SNAP, fast=True, ar32=True, fp8a8=False, shapes=None, n=128, reps=1, SN=4):
     import pmodel
     import pblocks as PB
     import quant as Q
@@ -32,7 +32,7 @@ def main(rank=0, world=1, model=SNAP, fast=True, ar32=True, fp8a8=False, shapes=
         W = sh[4] if len(sh) > 4 else 1
         eng = None
         try:
-            eng = SP.SpecEngine(m, D=D if m.mtp is not None else 0, C=C, W=W, T=0.0, E=E, EW=EW)
+            eng = SP.SpecEngine(m, D=D if m.mtp is not None else 0, C=C, W=W, T=0.0, E=E, EW=EW, SN=SN)
             eng.capture(use_graph=True)
             for case, ids in prompts.items():
                 for r in range(reps + 1):
@@ -48,6 +48,7 @@ def main(rank=0, world=1, model=SNAP, fast=True, ar32=True, fp8a8=False, shapes=
                         eng.out += e
                         eng.suf.extend(e)
                         eng._fill_suffix()
+                        eng._fill_echo()
                         passes += 1
                     torch.cuda.synchronize()
                     dt = time.perf_counter() - tq

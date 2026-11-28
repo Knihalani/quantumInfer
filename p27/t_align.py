@@ -34,8 +34,9 @@ def main():
           row['torch_graph_ms']=gbench(lambda: Q.moe_align_torch(idx,256,0,BM))
         except Exception as e: row['fast_err']=repr(e)[:200]
         if R*8<=256:
-          Q.ALIGN_TRITON=True
+          Q.ALIGN_TRITON,fast=True,Q.ALIGN_FAST
+          Q.ALIGN_FAST=False
           row['triton_ms']=bench(lambda: Q.moe_align(idx,256,0,BM))
-          Q.ALIGN_TRITON=False
+          Q.ALIGN_TRITON,Q.ALIGN_FAST=False,fast
         rows.append(row)
     return {'rows':rows}

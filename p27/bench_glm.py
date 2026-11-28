@@ -132,7 +132,7 @@ def _save_partial(R, tag):
 
 
 def main(rank=0, world=1, model=SNAP, plan=None, smax=2048, B_alloc=1, expert_shard="ep_tp", reps=2, D=None, C=8,
-         tag="bench", load_only=False, fast=True, align_triton=False, ar32=True, fp8a8=False, E=0, EW=1, W=1, online=False):
+         tag="bench", load_only=False, fast=True, align_triton=False, ar32=True, fp8a8=False, E=0, EW=1, W=1, online=False, SN=4):
     import pmodel
     import pblocks as PB
     import spec as SP
@@ -190,11 +190,11 @@ def main(rank=0, world=1, model=SNAP, plan=None, smax=2048, B_alloc=1, expert_sh
                         # bounded online rule: adaptive MTP depth/sibling width plus echo/no-echo variants, without an
                         # impractical full Cartesian capture of every historically supported shape
                         eng = SP.OnlineTree(m, Ds=(Dm,), Ws=(max(W, 1),), C=C, Cs=((8, C) if C > 8 else (C,)),
-                                            T=T, uid=seq, E=E, EW=EW, Es=((0, E) if E else (0,)),
+                                            T=T, uid=seq, E=E, EW=EW, SN=SN, Es=((0, E) if E else (0,)),
                                             start=(Dm, max(W, 1)))
                         eng.prepare(ids)
                     else:
-                        eng = SP.SpecEngine(m, D=Dm, C=C, W=W, T=T, uid=seq, E=E, EW=EW)
+                        eng = SP.SpecEngine(m, D=Dm, C=C, W=W, T=T, uid=seq, E=E, EW=EW, SN=SN)
                         eng.capture(use_graph=True)
                 runs = []
                 for r in range(reps + 1):

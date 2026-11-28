@@ -1,0 +1,91 @@
+P27 STATUS (UTC) - parallelism / MoE / MLA / fp8-fp4 / scale ladder
+
+09:00 Started. Read BENCH27_SPEC.md + README rounds 3-6 + gpu/engine/*. (API.txt not present yet.)
+09:01 Downloads of the old ladder (Qwen3.5-122B / 397B-FP8 / Kimi-K2) started, then STOPPED at 09:05 when the model
+      set was replaced (spec section "Model set replaced with current models").
+09:06 NEW downloads running (modal_dl.py, Modal volume qllm-big-vol v2, HF_HOME=/vol/hf), 3 CPU containers:
+        K0+K1  moonshotai/Kimi-K3.1-Pro rev 80aff651e9b2d2f5b9f70f92a0a7a77054418e16, 1561.4 GB, split even/odd shards
+               path /vol/hf/hub/models--moonshotai--Kimi-K3.1-Pro/snapshots/80aff651e9b2d2f5b9f70f92a0a7a77054418e16
+        M      tiny-random/kimi-k3.1-pro (done), Inferact/Kimi-K3.1-Pro-DSpark rev 50f5a10c (4.96 GB, done 09:06),
+               MiniMaxAI/MiniMax-M3.1-Flash rev ce7f4df8 (252.4 GB, downloading)
+      Progress lines below are appended as the downloads advance.
+
+FACTS FOUND (09:05)
+  - Kimi-K3.1-Pro ships NO modeling code (auto_map has only AutoConfig). tiny-random/kimi-k3.1-pro carries the pinned
+    K3 reference modeling (moonshotai/Kimi-K3 rev 9f62e4e9, modeling_kimi_k3.py + modeling_kimi_linear.py) and states
+    that released Transformers has no gated-DSA operator: in HF the DSA layers run their dense MLA core and the
+    indexer tensors are unused. vLLM's K3.1 build (image vllm/vllm-openai:kimi-k31, >=0.35 nightly) does run the
+    top-2048 indexer. => for contexts <= 2048 tokens DSA top-2048 == dense MLA exactly; above that the "published
+    computation" is ambiguous (HF reference = dense, vLLM = sparse). Documented in SPEC.txt.
+  - 1.56 TB of weights: does NOT fit 8xB200 (1.54 TB) or 8xH200 (1.13 TB) even before KV. Single node needs 8xB300
+    (2.3 TB). Otherwise 2 clustered nodes (16 GPUs).
+  - vLLM recipes saved in recipes/ (b300 baseline TP8, b300_agentx TP8+DCP8+DSpark, b300_agentx_ep +EP8).
+
+REQUESTS TO CORE (S27, gpu/engine/)  -- P27 works around all of these in exp_p27_scale/ (pmodel.PModel wraps the
+  core interfaces; nothing forked), but the core should own them:
+  R1 WeightIndex.get(device="cuda") loads onto cuda:0 in every rank (safetensors semantics): default to
+     f"cuda:{torch.cuda.current_device()}".  (P27 patches the instance in pmodel.build_spec_ext.)
+  R2 a residual-scheme hook in model.Model._stack (P27 has "standard" and "attn_res"); and a logits hook so a
+     vocab-sharded head can all-gather (P27: PModel.logits).
+  R3 blocks fuse projections with torch.cat(weights) -> breaks on coded weights; use a helper (P27: quant.cat_rows
+     returns a multi-segment QWeight with .lin()).
+  R4 a per-forward scratch dict on RowCtx for cross-layer state (P27 uses ctx._topk for DSA top-k reuse, ctx._anc).
+  R5 blocks.ALLREDUCE: P27 sets it to pblocks.all_reduce (fp32 NCCL all-reduce) when tp world > 1.
+
+09:19 GPU probes (modal_probe.py):
+      - 2 x 8 x B200 clustered: REFUSED at app creation: InvalidError("Cluster GPU count cannot exceed Workspace's max
+        concurrent GPUs (10)").  => this workspace can never run more than 10 GPUs at once, so multi-node 16-GPU is
+        impossible, and an 8-GPU container uses 8 of the 10 workspace GPUs shared by ALL lanes.
+      - 8 x B300 ("B300:8"): accepted by the API, but no container was scheduled in ~3 min (0 tasks); stopped at 09:21
+        when the headline moved to an 8xH200 model (no longer needed).
+09:12-09:21 HEADLINE CHANGE (spec "Headline model relaxed", coordinator): picked zai-org/GLM-5.3.
+      Candidates checked:
+        deepseek-ai/DeepSeek-V4.1-Flash-1017 (2026-10-17, 510 GB on disk, model_type deepseek_v41): NOT in
+          transformers 5.24.1 (latest; only deepseek_v4 exists) - the repo ships only inference/model.py, so there is
+          no native HF modeling for the fp32 reference (criterion 1 fails).  Exotic blocks too (hyper-connections,
+          engram tables, compressed attention).
+        zai-org/GLM-5.3 (2026-08-25, 755.7 GB FP8 block-128, model_type glm_moe_dsa): native transformers modeling
+          (transformers/models/glm_moe_dsa, incl. the DSA indexer, so the reference defines DSA exactly); vLLM recipe
+          for 8xH200 (vLLM >= 0.29, TP8, fp8 KV, MTP 5 spec tokens; saved recipes/vllm_glm53_h200.md); SGLang cookbook;
+          fits 8xH200 (1128 GB) with ~370 GB left for KV/activations.  => GLM-5.3.
+      Architecture: 78 layers (3 dense + 75 MoE), MLA (q_lora 2048, kv_lora 512, nope 192 + interleaved rope 64,
+        v 256, 64 heads) + DSA indexer (top-2048, own indexer every 4th layer, others reuse the previous top-k),
+        256 routed experts top-8 + 1 shared, sigmoid router + correction bias, routed scale 2.5, 1 MTP layer,
+        fp8 e4m3 block 128x128 weights, vocab 154,880.  For context <= 2048 DSA == dense MLA exactly.
+09:20 Kimi-K3.1-Pro downloads STOPPED (partial shards may remain on qllm-big-vol; optional now).
+09:20 GLM-5.3 download started: 3 CPU containers G0/G1/G2 (thirds of the 141 shards), rev
+      ba32f8c19c8738e2c57c71798c601d477a7bf844 -> /vol/hf/hub/models--zai-org--GLM-5.3/snapshots/ba32f8c1...
+      MiniMax-M3.1-Flash (252 GB) is DONE on the volume (09:18), tiny-random/kimi-k3.1-pro and the K3.1 DSpark draft too.
+09:24 PICK CONFIRMED FOR V27: zai-org/GLM-5.3 (rev ba32f8c1), native transformers modeling (model_type glm_moe_dsa,
+      transformers/models/glm_moe_dsa in transformers 5.24.1 -- NO trust_remote_code anywhere: neither our engine
+      nor the reference).  DeepSeek-V4.1-Flash has no native transformers class (deepseek_v41 absent) -> rejected.
+      Kimi-K3.1 work (needs remote modeling code) is DROPPED: the remote-code test t_tiny.py was never run and won't be.
+      Dev model: tiny-random/glm-5.3 (rev b0430c66, native glm_moe_dsa, fp8 block 32x32, index_topk 128 so the DSA
+      sparse path is exercised at short contexts).
+09:43 GLM-5.3 download COMPLETE on qllm-big-vol (3 containers, 755.7 GB, 0.20-0.35 GB/s each, 12-21 min).
+09:30-09:40 dev tests on tiny-random/glm-5.3 vs native HF fp32 (t_glm.py, 1xH100):
+      - fp8 block GEMM vs float64 dequant matmul: rel err 1e-7 (M = 1..300); grouped fp8 MoE GEMM + capacity-free
+        dispatch (all-local and EP-partitioned): rel err 2e-7, every routed pair present, non-local pairs = -1.
+      - bugs found and fixed: second expert GEMM indexed activations by token instead of slot; reference fp8 dequant
+        assumed 128x128 blocks (tiny uses 32x32) - now inferred from the scale grid.
+      - per-module (fp32 HF hooks): attention / dense MLP / MoE (same routing) agree at bf16 level (rel 0.4-0.7%);
+        remaining divergence = router near-ties of the random tiny model (different experts picked from bf16 vs fp32
+        inputs) - expected for random weights, judged end-to-end by the certificate on the real model.
+      - DSA (T=200 > top-128): our indexer's top-k rows identical to HF's on 92% of rows at layer 0 (the rest differ
+        by <= 4 boundary keys: bf16 vs fp32 index scores near ties).
+      - SpecEngine (core) with the GLM MTP layer + suffix chain, CUDA graph: runs; greedy streams gap <= 0.03.
+09:39 rank-device bug (safetensors "cuda" = cuda:0) fixed for SPMD ranks.
+09:40-09:50 2xH100 TP/EP test QUEUED >10 min: workspace max 10 concurrent GPUs, ~10 single-GPU containers of other
+      lanes running.  Asked the coordinator for an 8-GPU window (needed for 8xH200).
+10:24 H200:8 request queued 9 min with 9 workspace GPUs free (no H200 capacity) -> cancelled; switched the headline hardware to 8xB200 (spec allows 8xH200 or 8xB200); ALL engines (ours + vLLM + SGLang) on 8xB200.
+10:24-10:26 WINDOW 1 (8xB200): reduced-depth check on the REAL GLM-5.3 checkpoint (t_glm.main_real: first 4 layers =
+      3 dense + 1 MoE, + final norm + head; TP8 attention/dense, experts loaded EP and re-laid-out to TP over NVLink),
+      vs HF fp32 with the same 4 layers: 64 positions, gap max 0.478 (< 0.5), argmax agree 75% (a 4-layer stub has
+      no trained logits: near-flat), max |dlogit| 0.77 std.  Real 128x128 fp8 blocks, EP->TP all-to-all and 8-rank
+      NCCL all worked.  Load of those layers 22 s.
+10:26 vLLM 0.34.0 (TP8, MTP 5 spec tokens, fp8 KV = recipe best) started on 8xB200; checkpoint loading runs at
+      ~7 s per 5.4 GB shard (~0.75 GB/s) => ~17 min load for vLLM.  SGLang may not fit in window 1 (then window 3).
+      Meanwhile (no dev GPU 10:15-12:15): engine loading parallelised (16 reader threads per expert set x 4 layers
+      concurrently per rank, thread-local safetensors handles; EP->TP collectives afterwards in layer order), fused
+      RMSNorm/residual (core rms_fused), compiled glue, single-GEMM fused fp8 projections, Triton dispatch kernel
+      (validated at 12:15 before use).  run_window2.sh = our bench at 12:15.
