@@ -80,14 +80,19 @@ class QuantumSpeculator(MTPSpeculator):
                 skip_attn_for_dummy_run=skip_attn_for_dummy_run, mm_inputs=mm_inputs,
                 is_profile=is_profile, num_speculative_tokens=outer_k)
             if self.mix_mode == "confidence":
-                # Quantum superposition collapse: compare learned per-position acceptance
-                # confidence and let the stronger world supply each draft token.  The
-                # verifier remains exact regardless of which proposer won.
-                mc = self.draft_token_confidence_probs[idx, :outer_k]
-                sc = self.suffix.draft_token_confidence_probs[idx, :outer_k]
-                take = sc > (mc + self.mix_margin)
+                # Collapse each request to one coherent world: mixing individual positions
+                # would leave MTP suffixes conditioned on tokens they did not actually
+                # follow. Compare survival probability of the two complete chains.
+                mc = self.draft_token_confidence_probs[idx, :outer_k].clamp_min(1e-3)
+                sc = self.suffix.draft_token_confidence_probs[idx, :outer_k].clamp_min(1e-3)
+                ms = mc.prod(dim=1)
+                ss = sc.prod(dim=1)
+                # A long exact suffix match is strong evidence even before its online
+                # acceptance statistics warm up.
+                take = (ss > ms * (1.0 + self.mix_margin))[:, None]
                 drafts[:, :outer_k] = torch.where(take, sd[:n, :outer_k], drafts[:, :outer_k])
-                self.draft_token_confidence_probs[idx, :outer_k] = torch.maximum(mc, sc)
+                self.draft_token_confidence_probs[idx, :outer_k] = torch.where(
+                    take, sc, self.draft_token_confidence_probs[idx, :outer_k])
             else:
                 # MTP owns the high-confidence prefix; suffix memory extends the chain.
                 drafts[:, mtp_k:outer_k] = sd[:n, mtp_k:outer_k]

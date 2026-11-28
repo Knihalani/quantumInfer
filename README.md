@@ -38,6 +38,23 @@ npx quantuminfer install
 cd quantumInfer/p27
 ```
 
+## Production vLLM plugin (active frontier)
+
+`vllm_plugin/` packages the quantumInfer hybrid proposer as a standard vLLM general plugin. It combines MTP, whole-history suffix memory, and Jacobi fixed-point reuse inside vLLM's production runtime (continuous batching, optimized FP8 MoE/MLA kernels, CUDA graphs, OpenAI-compatible serving). The target-side verifier remains exact speculative verification within vLLM's numerical configuration.
+
+```bash
+pip install vllm==0.34.0
+pip install ./vllm_plugin
+
+# Offline or serve use: method "quantum" is registered by the installed entry point.
+vllm serve zai-org/GLM-5.3 \
+  --tensor-parallel-size 8 \
+  --kv-cache-dtype fp8 \
+  --speculative-config '{"method":"quantum","num_speculative_tokens":12,"enable_adaptive_verification":true}'
+```
+
+Useful proposer environment knobs: `QUANTUM_MTP_LEN` (default 5), `QUANTUM_JACOBI=0/1`, `QUANTUM_SUFFIX=0/1`, and `QUANTUM_MIX=tail|confidence`.
+
 ## Run on Modal
 
 Store the Hugging Face cache in a Modal volume named `qllm-big-vol` mounted at `/vol`, with GLM-5.3 present under HF's standard cache layout. Then:
@@ -94,4 +111,4 @@ Speculative proposals only decide which tokens are tested. Every emitted token i
 
 ## Status
 
-Research-grade inference engine, not yet a serving replacement for vLLM or SGLang. It currently emphasizes single-user/low-batch decode innovation and kernel-level measurement; continuous batching, OpenAI-compatible serving, broad model coverage, and production hardening are future work.
+The standalone research engine is not yet a serving replacement for vLLM or SGLang. The active production path is the vLLM plugin above, which inherits vLLM serving, batching, kernel, and deployment infrastructure while adding quantumInfer proposers. The standalone engine remains the exactness/reference and kernel research implementation.
