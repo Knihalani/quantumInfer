@@ -91,6 +91,20 @@ class WeightIndex:
         idx[dim] = slice(rank * c, (rank + 1) * c)
         return self._scaled(name, sl[tuple(idx)].to(device), shard)
 
+    def get_row_range(self, name, a, b, device=None):
+        """rows [a, b) of a 2-D weight, regardless of the full-tensor TP sharding."""
+        from safetensors import safe_open
+        from dev import DEV, CUDA
+        if device is None:
+            import torch
+            device = f"cuda:{torch.cuda.current_device()}" if CUDA else DEV
+        f = self.map[name]
+        key = (f, device)
+        if key not in self._open:
+            self._open[key] = safe_open(os.path.join(self.path, f), "pt", device=device)
+        sl = self._open[key].get_slice(name)
+        return self._scaled(name, sl[a:b].to(device), None)
+
     def close(self):
         self._open = {}
 

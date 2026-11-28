@@ -231,6 +231,8 @@ class PModel:
         t0 = time.time()
         spec, W, cfg = build_spec_ext(path)
         self.spec, self.path, self.cfg = spec, path, cfg
+        self.Widx, self.head_name = W, spec["head"]
+        self._draft_heads = {}
         self.tp = tp or {"rank": 0, "world": 1, "group": None}
         if spec.get("qblock"):
             PB.QBLOCK.update(qn=spec["qblock"][0], qk=spec["qblock"][1])
@@ -373,8 +375,12 @@ class PModel:
             return self.head
         w = self.tp["world"]
         assert n % w == 0, (n, w)
-        sub = self.head_shard[:n // w]
-        return _GatherHead(sub, self.g) if w > 1 else sub
+        if n not in self._draft_heads:
+            c = n // w
+            a = self.tp["rank"] * c
+            sub = self.Widx.get_row_range(self.head_name, a, a + c)
+            self._draft_heads[n] = _GatherHead(sub, self.g) if w > 1 else sub
+        return self._draft_heads[n]
 
     @torch.no_grad()
     def prefill(self, toks, b=0, pos0=0, chunk=8192, keep_hidden=True):
