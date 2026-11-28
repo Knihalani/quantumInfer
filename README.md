@@ -55,6 +55,9 @@ modal run modal_p27.py --job t_align --gpus dev
 modal run modal_p27.py --job t_fp8dense --gpus dev
 modal run modal_p27.py --job t_symm --gpus h100x2
 modal run modal_p27.py --job t_glm --gpus dev
+modal run modal_p27.py --job t_echo --gpus dev
+modal run modal_p27.py --job t_gsuf --gpus dev
+modal run modal_p27.py --job t_jac --gpus dev
 ```
 
 ## Exactness
