@@ -12,14 +12,15 @@ All quantumInfer numbers are exact target-model decode measurements on Modal, FP
 | tuned/wide tree sweep, 8x B300, D3/C32 | 169.2 | 6.10 | 103.5 | 3.76 |
 | tuned/echo sweep, 8x B300, D3/C16/E8/EW3 | 151.6 | 5.57 | 99.1 | 3.66 |
 | bounded online tree, 8x B300, adaptive C8/C32 + echo/no-echo | 78.9 | 2.93 | 88.6 | 3.31 |
+| final repeated, 8x B300, D3/C32, fused router | 144.6 | 5.20 | 94.2 | 3.40 |
 
-The final authoritative repeated benchmark is `res_glm_final_c32_b300.json` when present.
+The final authoritative repeated benchmark is `res_glm_final_c32_b300.json`: code 144.6 tok/s at 5.20 target-verified tokens/pass; chat 94.2 tok/s at 3.40 tokens/pass; zero runtime errors over three timed repetitions per case.
 
 ## External competitor reference points
 
 These are published serving measurements, not controlled same-harness comparisons:
 
-- InferenceX/SemiAnalysis GLM-5.3 on B200: SGLang FP8 sustains 13,575 aggregate output tokens/s/GPU at 50 tokens/s/user; Dynamo SGLang FP4 reaches 18,177 aggregate tokens/s/GPU at 75 tokens/s/user and 17,724 at 100 tokens/s/user; peak measured throughput 19,950 tokens/s/GPU.
+- [InferenceX/SemiAnalysis GLM-5.3 on B200](https://inferencex.semianalysis.com/run/glm-5-3-on-b200): SGLang FP8 sustains 13,575 aggregate output tokens/s/GPU at 50 tokens/s/user; Dynamo SGLang FP4 reaches 18,177 aggregate tokens/s/GPU at 75 tokens/s/user and 17,724 at 100 tokens/s/user; peak measured throughput 19,950 tokens/s/GPU.
 - NVIDIA Dynamo GLM-5.3-Flash synthetic speculative benchmark: simulated acceptance length 2.5657; SGLang aggregated B200 reports 579.1 system output tok/s/GPU and 50.7 user output tok/s P50 at concurrency 56; GB200 disaggregated reports 619.7 system output tok/s/GPU and 80.1 user output tok/s P50 at concurrency 128.
 
 These competitor numbers are high-concurrency serving totals, often FP4 or simulated-acceptance configurations. quantumInfer's current numbers are exact FP8 single-user decode across an 8-GPU node. Therefore quantumInfer should not yet be claimed as a serving-throughput winner; its current advantage is speculative-tree depth/acceptance research and exactness, while vLLM/SGLang/Dynamo remain far ahead as production serving systems.
