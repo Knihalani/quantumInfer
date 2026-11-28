@@ -58,7 +58,17 @@ The important discovery is that no single fixed tree is globally best: code want
 
 These are published serving measurements, not controlled same-harness comparisons:
 
-- [InferenceX/SemiAnalysis GLM-5.3 on B200](https://inferencex.semianalysis.com/run/glm-5-3-on-b200): SGLang FP8 sustains 13,575 aggregate output tokens/s/GPU at 50 tokens/s/user; Dynamo SGLang FP4 reaches 18,177 aggregate tokens/s/GPU at 75 tokens/s/user and 17,724 at 100 tokens/s/user; peak measured throughput 19,950 tokens/s/GPU.
+- [InferenceX/SemiAnalysis GLM-5.3 on B200](https://inferencex.semianalysis.com/run/glm-5-3-on-b200), real-hardware AgentX concurrency sweep, 2026-10-22 to 2026-11-06:
+
+| per-user interactivity target | aggregate tokens/s/GPU | best engine/precision |
+|---:|---:|---|
+| 50 tok/s | 13,575 | SGLang FP8 |
+| 75 tok/s | 18,177 | Dynamo SGLang FP4 |
+| 100 tok/s | 17,724 | Dynamo SGLang FP4 |
+| 150 tok/s | 13,021 | Dynamo SGLang FP4 |
+| 200 tok/s | 9,876 | Dynamo SGLang FP4 |
+
+Peak measured throughput across all their configurations is 19,950 tokens/s/GPU. These are aggregate high-concurrency serving totals, so they are not numerically comparable to quantumInfer's single-user tok/s; the useful comparison is that quantumInfer's single-user decode speed is already in the 100-150 tok/s interactivity range, while its aggregate batching throughput is far below production serving systems.
 - NVIDIA Dynamo GLM-5.3-Flash synthetic speculative benchmark: simulated acceptance length 2.5657; SGLang aggregated B200 reports 579.1 system output tok/s/GPU and 50.7 user output tok/s P50 at concurrency 56; GB200 disaggregated reports 619.7 system output tok/s/GPU and 80.1 user output tok/s P50 at concurrency 128.
 
 These competitor numbers are high-concurrency serving totals, often FP4 or simulated-acceptance configurations. quantumInfer's current numbers are exact FP8 single-user decode across an 8-GPU node. Therefore quantumInfer should not yet be claimed as a serving-throughput winner; its current advantage is speculative-tree depth/acceptance research and exactness, while vLLM/SGLang/Dynamo remain far ahead as production serving systems.
