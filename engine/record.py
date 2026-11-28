@@ -83,6 +83,42 @@ def gumbel_argmax(z, rid, T=1.0):
     return oi.gather(1, ov.argmax(1, keepdim=True))[:, 0].long()
 
 
+
+
+@triton.jit
+def _gtopk_k(Z, RID, OV, OI, V, sz, invT, NCH, GREEDY: tl.constexpr, K: tl.constexpr, BLOCK: tl.constexpr):
+    r = tl.program_id(0)
+    c = tl.program_id(1)
+    offs = c * BLOCK + tl.arange(0, BLOCK)
+    msk = offs < V
+    z = tl.load(Z + r * sz + offs, mask=msk, other=0.0).to(tl.float32)
+    rid = tl.load(RID + r)
+    if GREEDY:
+        s = z
+    else:
+        s = z * invT + _gumbel(rid, offs)
+    s = tl.where(msk, s, float("-inf"))
+    lane = tl.arange(0, BLOCK)
+    for j in tl.static_range(K):
+        m = tl.max(s, 0)
+        i = tl.argmax(s, 0)
+        tl.store(OV + (r * NCH + c) * K + j, m)
+        tl.store(OI + (r * NCH + c) * K + j, i + c * BLOCK)
+        s = tl.where(lane == i, float("-inf"), s)
+
+
+def gumbel_topk(z, rid, T=1.0, k=1):
+    """top-k tokens of z/T + deterministic Gumbel without materialising the (R, V) score field."""
+    R, V = z.shape
+    nch = triton.cdiv(V, GB)
+    ov = torch.empty(R, nch * k, device=z.device, dtype=torch.float32)
+    oi = torch.empty(R, nch * k, device=z.device, dtype=torch.int32)
+    _gtopk_k[(R, nch)](z, rid, ov, oi, V, z.stride(0), 1.0 / max(T, 1e-6), nch,
+                       GREEDY=(T == 0), K=k, BLOCK=GB)
+    tk = ov.topk(k, 1).indices
+    return oi.gather(1, tk).long()
+
+
 def _fmix_t(x):
     M = 0xFFFFFFFF
     x = x ^ (x >> 16)

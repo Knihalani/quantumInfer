@@ -165,6 +165,11 @@ class SpecEngine:
             al = set(anc[l])
             self.esrc.append({dd: max(rows, key=lambda r: (sum(a in al for a in anc[r]), -r))
                               for dd, rows in bydep.items()})
+        self.esrc_maxdep = max(bydep)
+        self.esrc_dense = torch.full((self.N, self.esrc_maxdep + 1), -1, dtype=torch.long, device=DEV)
+        for l, mp in enumerate(self.esrc):
+            for dd, row in mp.items():
+                self.esrc_dense[l, dd] = row
         self.keepz = bool(E)  # OnlineTree sets it on echo-free shapes too, so a switch hands fresh logits over
         self.zfrom = None  # engine whose last pass's logits feed this engine's next echo fill (set by OnlineTree)
         self.zleaf = None
@@ -286,6 +291,31 @@ class SpecEngine:
         if sibs is not None:
             self.tok[:, self.sib_rows[0]:self.sib_rows[0] + len(self.sib_rows)] = sibs.reshape(self.B, -1)
 
+    def _echo_body(self, z, leaf, lens0, alen):
+        """in-graph echo fill: the source row is tensor-selected from this pass's tree, so next-pass echo drafting
+        costs no host synchronisation or eager launch stream (the original lane-I1 bottleneck)."""
+        B, E, EW = self.B, self.E, self.EW
+        if not hasattr(self, "_echo_rows_t"):
+            self._echo_rows_t = torch.tensor(self.echo_rows, device=DEV)
+            self._echo_sib_t = (torch.tensor([r for sb in self.echo_sib for r in sb], device=DEV) if EW > 1 else None)
+            self._echo_depth = torch.arange(1, E + 1, device=DEV)
+        dd = alen.long()[:, None] + self._echo_depth[None, :] - 1
+        valid = (dd >= 0) & (dd <= self.esrc_maxdep)
+        dc = dd.clamp(0, self.esrc_maxdep)
+        src = self.esrc_dense[leaf.long()[:, None], dc]
+        valid &= src >= 0
+        flat = torch.arange(B, device=DEV)[:, None] * self.N + src.clamp(min=0)
+        sc = z[flat].float()
+        sc = torch.where(valid[:, :, None], sc, torch.zeros_like(sc))
+        newl = lens0.long() + alen.long()
+        pos = newl[:, None] + self._echo_depth[None, :]
+        rid = ((self.uid_t[:, None] & 2047) * (1 << 21) + pos).reshape(-1).long()
+        from record import gumbel_topk
+        top = gumbel_topk(sc.reshape(B * E, -1), rid, self.T, EW).view(B, E, EW)
+        self.tok[:, self._echo_rows_t] = top[:, :, 0]
+        if self._echo_sib_t is not None:
+            self.tok[:, self._echo_sib_t] = top[:, :, 1:].reshape(B, -1)
+
     def _mtp_chain(self, tok_next, hid, lens0, alen):
         """catch-up rows (tok_next (B, ML), hid (B*ML, d)) at lens0, alen valid; then the draft chain."""
         m, B = self.m, self.B
@@ -299,6 +329,7 @@ class SpecEngine:
 
     def _body(self):
         m, B, N, T = self.m, self.B, self.N, self.T
+        lens0 = self.lens.clone()
         ctx = RowCtx.tree(self.shape, self.lens, B)
         h = m.tree(self.tok, ctx)
         z = self._ban(m.logits(h))
@@ -327,7 +358,7 @@ class SpecEngine:
         if self.D:
             hsrc = h if self.mtp_hidden == "final" else m.xpre
             hid = hsrc.view(B, N, -1).gather(1, ap[:, :, None].expand(-1, -1, hsrc.shape[-1])).reshape(B * self.ML, -1)
-            drafts, sibs = self._mtp_chain(em, hid, self.lens.clone(), alen)
+            drafts, sibs = self._mtp_chain(em, hid, lens0, alen)
             self._write_drafts(drafts, sibs)
         if self.Dd:
             self._draft_chain(ap, alen, bonus)
@@ -340,6 +371,8 @@ class SpecEngine:
             self.tok[:, jr[0]:jr[0] + self.J] = torch.where(ok_, jp.gather(1, src.clamp(max=self.J - 1)), 0)
         self.lens.add_(alen)
         self.tok[:, 0] = bonus
+        if self.E and CUDA:
+            self._echo_body(z, leaf, lens0, alen)
 
     # ------------------------------------------------------------------ graph
     def _blocks(self):
@@ -448,6 +481,8 @@ class SpecEngine:
         self.tok[0, self.suf_rows[0]:self.suf_rows[0] + self.C].copy_(torch.from_numpy(row), non_blocking=True)
 
     def _fill_echo(self):
+        if self.E and CUDA and self.graph is not None:
+            return  # captured into the pass graph by _echo_body
         """Amplitude echo: draft row at depth d holds the token at absolute position lens + d.  The previous pass
         measured target logits z at the tree row whose position was lens + d - 1 (its own measurement was the
         committed token, its logits the target's best estimate of this position).  Re-measuring that estimate
