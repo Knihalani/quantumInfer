@@ -43,6 +43,7 @@ def _measurement_capture_patch():
 
 class QuantumSpeculatorConfig(MTPSpeculatorConfig):
     base_method = "quantum"
+    supported_options = MTPSpeculatorConfig.supported_options | {"speculator_options"}
     speculator_class = "quantum_infer_vllm.spec.QuantumSpeculator"
 
 
@@ -51,13 +52,18 @@ class QuantumSpeculator(MTPSpeculator):
         super().__init__(vllm_config, device)
         assert req_states is not None
         self.req_states = req_states
-        self.mtp_len = int(os.environ.get("QUANTUM_MTP_LEN", "5"))
-        self.use_suffix = os.environ.get("QUANTUM_SUFFIX", "1") != "0"
-        self.suffix_max_batch = int(os.environ.get("QUANTUM_SUFFIX_MAX_BATCH", "32"))
-        self.mix_mode = os.environ.get("QUANTUM_MIX", "tail")
-        self.mix_margin = float(os.environ.get("QUANTUM_MIX_MARGIN", "0.10"))
-        self.use_jacobi = os.environ.get("QUANTUM_JACOBI", "1") != "0"
-        self.use_measurements = os.environ.get("QUANTUM_MEAS", "1") != "0"
+        spec_opts = getattr(vllm_config.speculative_config, "speculator_options", None) or {}
+
+        def opt(name, env_name, default, cast):
+            return cast(spec_opts.get(name, os.environ.get(env_name, str(default))))
+
+        self.mtp_len = opt("mtp_len", "QUANTUM_MTP_LEN", 5, int)
+        self.use_suffix = opt("suffix", "QUANTUM_SUFFIX", 1, int) != 0
+        self.suffix_max_batch = opt("suffix_max_batch", "QUANTUM_SUFFIX_MAX_BATCH", 32, int)
+        self.mix_mode = str(spec_opts.get("mix", os.environ.get("QUANTUM_MIX", "tail")))
+        self.mix_margin = opt("mix_margin", "QUANTUM_MIX_MARGIN", 0.10, float)
+        self.use_jacobi = opt("jacobi", "QUANTUM_JACOBI", 1, int) != 0
+        self.use_measurements = opt("measurements", "QUANTUM_MEAS", 1, int) != 0
         self.suffix = SuffixSpeculator(vllm_config, device, req_states) if self.use_suffix else None
         K = self.num_speculative_steps
         self.prev_drafts = torch.full((self.max_num_reqs, K), -1, dtype=torch.int64, device=device)
