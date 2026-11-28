@@ -26,5 +26,5 @@ def main():
   def unf():
    hh=Q.moe_fp8_gemm(x,w,s,qn,qk,pr,be,BM); return F.silu(hh[:,:I])*hh[:,I:]
   rows.append({'R':R,'maxdiff':(a[pr>=0].float()-ref[pr>=0].float()).abs().max().item(),'rel':((a[pr>=0].float()-ref[pr>=0].float()).abs().max()/ref[pr>=0].float().abs().max()).item(),
-    'fused_ms':gb(lambda:Q.moe_fp8glu_gemm(x,w,s,qn,qk,pr,be,BM,I)),'fused8_ms':gb(lambda:Q.moe_fp8glu_gemm(x,w,s,qn,qk,pr,be,BM,I,nw=8)),'unfused_ms':gb(unf)})
+    'fused64_ms':gb(lambda:Q.moe_fp8glu_gemm(x,w,s,qn,qk,pr,be,BM,I)),'fused32_ms':gb(lambda:Q.moe_fp8glu_gemm(x,w,s,qn,qk,pr,be,BM,I,BN=32)),'fused16_ms':gb(lambda:Q.moe_fp8glu_gemm(x,w,s,qn,qk,pr,be,BM,I,BN=16)),'unfused_ms':gb(unf)})
  return {'rows':rows}

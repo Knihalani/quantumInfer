@@ -367,6 +367,15 @@ class PModel:
     def logits(self, h):
         return PB.all_gather_last(F.linear(h, self.head_shard), self.g)
 
+    def draft_head(self, n):
+        """vocab-truncated proposer head: only the first n token ids are draftable; verification still uses logits()."""
+        if not n or n >= self.V:
+            return self.head
+        w = self.tp["world"]
+        assert n % w == 0, (n, w)
+        sub = self.head_shard[:n // w]
+        return _GatherHead(sub, self.g) if w > 1 else sub
+
     @torch.no_grad()
     def prefill(self, toks, b=0, pos0=0, chunk=8192, keep_hidden=True):
         outs = []

@@ -1122,8 +1122,8 @@ class MoE:
             qn, qk = QBLOCK["qn"], QBLOCK["qk"]
             gv = (1 if R == 1 else BM) if small_fp8 else False
             gemm = Q.moe_fp8a8_gemm if MOE_FP8A8 else Q.moe_fp8_gemm
-            if False and not MOE_FP8A8 and self.act[0] == "silu" and ex.w13.shape[1] == 2 * ex.inter and ex.inter % qn == 0 and ex.inter % 64 == 0 and ex.w13.shape[2] % qk == 0:
-                a = Q.moe_fp8glu_gemm(xe, ex.w13, ex.s13, qn, qk, pr, be, BM, ex.inter)
+            if not MOE_FP8A8 and self.act[0] == "silu" and ex.w13.shape[1] == 2 * ex.inter and ex.inter % qn == 0 and ex.inter % 32 == 0 and ex.w13.shape[2] % qk == 0:
+                a = Q.moe_fp8glu_gemm(xe, ex.w13, ex.s13, qn, qk, pr, be, BM, ex.inter, BN=32)
             else:
                 h = gemm(xe, ex.w13, ex.s13, qn, qk, pr, be, BM, gemv1=gv) if not MOE_FP8A8 else gemm(xe, ex.w13, ex.s13, qn, qk, pr, be, BM)
                 a = act_glu(h, ex.inter, self.act)

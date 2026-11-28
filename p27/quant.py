@@ -621,15 +621,15 @@ def _moe_fp8glu_k(A, W, S, C, PAIR_ROW, BLK_EXP, I, K, sa, swe, swn, sse, ssn, s
     tl.store(C + rows[:, None] * sc + n[None, :], y, mask=valid[:, None])
 
 
-def moe_fp8glu_gemm(a, w8, s, qn, qk, pair_row, blk_exp, BM, inter, nw=4):
+def moe_fp8glu_gemm(a, w8, s, qn, qk, pair_row, blk_exp, BM, inter, nw=4, BN=64):
     """moe_fp8_gemm specialised for [gate|up] + silu, returning the activation directly (P_pad, inter) bf16."""
     P = pair_row.shape[0]
     E, N, K = w8.shape
     assert N == 2 * inter and inter % qn == 0 and inter % 64 == 0 and K % qk == 0
     c = torch.empty(P, inter, dtype=torch.bfloat16, device=a.device)
-    _moe_fp8glu_k[(P // BM, triton.cdiv(inter, 64))](a, w8, s, c, pair_row, blk_exp, inter, K, a.stride(0),
+    _moe_fp8glu_k[(P // BM, triton.cdiv(inter, BN))](a, w8, s, c, pair_row, blk_exp, inter, K, a.stride(0),
         w8.stride(0), w8.stride(1), s.stride(0), s.stride(1), c.stride(0), triton.cdiv(K, qk),
-        BM=BM, BN=64, BK=qk, QN=qn, num_warps=nw)
+        BM=BM, BN=BN, BK=qk, QN=qn, num_warps=nw)
     return c
 
 
