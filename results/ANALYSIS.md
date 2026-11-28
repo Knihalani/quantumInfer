@@ -11,7 +11,8 @@ All quantumInfer numbers are target-measured decode results: proposals only affe
 | optimized, 8x B300, D3/C8 | 113.4 | 3.40 | 108.4 | 3.27 |
 | tuned/wide tree sweep, 8x B300, D3/C32 | 169.2 | 6.10 | 103.5 | 3.76 |
 | tuned/echo sweep, 8x B300, D3/C16/E8/EW3 | 151.6 | 5.57 | 99.1 | 3.66 |
-| bounded online tree, 8x B300, adaptive C8/C32 + echo/no-echo | 78.9 | 2.93 | 88.6 | 3.31 |
+| bounded online tree before rank-consistency fix, 8x B300 | 78.9 | 2.93 | 88.6 | 3.31 |
+| fixed bounded online tree, 8x B300, adaptive C8/C32 + echo/no-echo | 139.2 | 5.20 | 91.1 | 3.36 |
 | final repeated, 8x B300, D3/C32, fused router | 144.6 | 5.20 | 94.2 | 3.40 |
 
 The final authoritative repeated benchmark is `res_glm_final_c32_b300.json`: code 144.6 tok/s at 5.20 target-verified tokens/pass; chat 94.2 tok/s at 3.40 tokens/pass; zero runtime errors over three timed repetitions per case.
@@ -47,7 +48,7 @@ These competitor numbers are high-concurrency serving totals, often FP4 or simul
 - Long suffix chains are extremely strong on repetitive code: D3/C32 reached 6.10 exact target-verified tokens/pass and 169 tok/s in the sweep.
 - The same long suffix chain hurts chat because speculative row cost rises faster than acceptance; adaptivity is necessary in general.
 - Echo helps code but is not universally positive once its extra rows and host fill cost are included.
-- The full online rule was worse than the best fixed shape in the first GLM test, despite being theoretically attractive; host adaptation and shape switching are not free at this scale.
+- The first online rule was terrible because SPMD ranks could choose different shapes; after forcing rank-zero shape consensus it reached 139.2/91.1 tok/s, close to but still behind the best fixed shape. Distributed control-plane consistency was a hidden performance bug.
 - CUDA-graph timing exposed operations that look cheap eagerly but dominate captured decode: dispatch alignment, reduction glue, and collective latency.
 - Tiny reduction-order differences across tree widths can flip near-tie greedy tokens and lead to numerically valid but different token trajectories; speculative acceptance comparisons are therefore partly chaotic, not a clean scalar model property.
 - The wide-tree blocker was a hidden 31-row ancestor bitmask limit, not a model-quality or speculative-decoding limit.
