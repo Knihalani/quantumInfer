@@ -39,7 +39,7 @@ else if (cmd === 'quickstart') {
   }
   console.log(`Installed quantumInfer source to ${dest}`);
   console.log('Next: python3 -m pip install modal torch --user && modal setup');
-  console.log('Then: cd quantumInfer/p27 && modal run modal_p27.py --job t_align --gpus dev');
+  console.log(`Then: cd ${dest}/p27 && modal run modal_p27.py --job t_align --gpus dev`);
 } else if (cmd === 'doctor') {
   let ok = true;
   for (const x of ['python3', 'modal', 'git']) ok = sh(x, ['--version'], { stdio: 'pipe' }) && ok;
