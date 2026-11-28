@@ -8,7 +8,7 @@ import bench_glm as BG
 
 
 def main(rank=0, world=1, model=BG.SNAP, configs=None, reps=1, tag="multi", fast=True, align_triton=True,
-         ar32=True, fp8a8=False):
+         ar32=True, fp8a8=False, t1=False):
     import pmodel
     import pblocks as PB
     import spec as SP
@@ -23,17 +23,20 @@ def main(rank=0, world=1, model=BG.SNAP, configs=None, reps=1, tag="multi", fast
     tok = AutoTokenizer.from_pretrained(model)
     R = {"model": model, "gpu": torch.cuda.get_device_name(), "world": world, "load_s": time.time() - t0,
          "configs": [], "errors": []}
-    cases = [("code", tok("def fibonacci(n):", add_special_tokens=False).input_ids),
-             ("chat", BG.chat_ids(tok, BG.CHAT_Q))]
+    if t1:
+        cases = [("t1/chat", BG.chat_ids(tok, BG.CHAT_Q), 1.0, 5001)]
+    else:
+        cases = [("code", tok("def fibonacci(n):", add_special_tokens=False).input_ids, 0.0, 0),
+                 ("chat", BG.chat_ids(tok, BG.CHAT_Q), 0.0, 0)]
     m.alloc(1, 2048)
     S = []
     for ci, cfg in enumerate(configs):
         CR = {"config": cfg, "single": []}
-        for name, ids in cases:
+        for name, ids, T, seq in cases:
             eng = None
             try:
-                eng = SP.SpecEngine(m, D=cfg.get("D", 3), C=cfg.get("C", 8), W=cfg.get("W", 1), T=0.0,
-                                    uid=0, E=cfg.get("E", 0), EW=cfg.get("EW", 1), SN=cfg.get("SN", 4),
+                eng = SP.SpecEngine(m, D=cfg.get("D", 3), C=cfg.get("C", 8), W=cfg.get("W", 1), T=T,
+                                    uid=seq, E=cfg.get("E", 0), EW=cfg.get("EW", 1), SN=cfg.get("SN", 4),
                                     dvocab=cfg.get("dvocab") or None)
                 eng.capture(use_graph=True)
                 runs = []
@@ -50,7 +53,7 @@ def main(rank=0, world=1, model=BG.SNAP, configs=None, reps=1, tag="multi", fast
                     BG.sync()
                     tn = time.perf_counter() - tq
                     if r == 0:
-                        BG._streams_add(S, f"c{ci}/{name}", ids, o["out"], 0.0)
+                        BG._streams_add(S, f"c{ci}/{name}", ids, o["out"], T, seq if T else None)
                         continue
                     runs.append({"t1": t1, "t256": tn, "tok_s": 255 / max(tn - t1, 1e-9),
                                  "tok_per_pass": o["tok_per_pass"], "engine_decode_tok_s": o["decode_tok_s"]})
