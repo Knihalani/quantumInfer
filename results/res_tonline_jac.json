@@ -1,0 +1,13 @@
+{
+ "T0.0_same_shape_exact": true,
+ "T0.0_multi_shape_completed": true,
+ "T1.0_same_shape_exact": true,
+ "T1.0_multi_shape_completed": true,
+ "summary": {
+  "T0.0_same_shape_exact": true,
+  "T0.0_multi_shape_completed": true,
+  "T1.0_same_shape_exact": true,
+  "T1.0_multi_shape_completed": true
+ },
+ "job_s": 17.62924027442932
+}
