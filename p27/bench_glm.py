@@ -117,8 +117,23 @@ class BatchDecoder:
         return torch.stack(outs, 1)
 
 
+def _tail_periodicity(out, n=128):
+    """best exact period match fraction in the generated tail: a repeat-loop detector for benchmark hygiene."""
+    tail = list(map(int, out))[-n:]
+    if len(tail) < 16:
+        return 0.0, 0
+    best, bp = 0.0, 0
+    for p in range(2, len(tail) // 2 + 1):
+        v = sum(tail[i] == tail[i - p] for i in range(p, len(tail))) / (len(tail) - p)
+        if v > best:
+            best, bp = v, p
+    return best, bp
+
+
 def _streams_add(S, key, prompt, out, T, seq=None):
+    per, period = _tail_periodicity(out)
     S.append({"id": key, "prompt": list(map(int, prompt)), "out": list(map(int, out)), "T": T,
+              "tail_periodicity": per, "tail_period": period,
               **({"seq": int(seq)} if seq is not None else {})})
 
 
