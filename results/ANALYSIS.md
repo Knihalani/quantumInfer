@@ -100,7 +100,7 @@ Evaluated but not enabled by default:
 
 Not yet ported to GLM-5.3:
 
-- Jacobi fixed-point chains and trajectory n-gram pools. Earlier 8B evidence showed roughly +10-12% at exact T=1 but little or no greedy gain; GLM porting is a T=1 follow-up rather than a headline-greedy priority.
+- Jacobi fixed-point chains are present in the core engine and are now exposed in the GLM benchmark harness; full-scale GLM T=1 measurement is the remaining validation step. Earlier 8B evidence showed roughly +10-12% at exact T=1 but little or no greedy gain. Trajectory n-gram pools remain a follow-up because whole-context suffix chains already cover much of the same greedy-text structure.
 - Many-worlds shared-prompt batching and Collapse-style dynamic batch removal. They are serving/workload machinery rather than single-user decode innovations.
 - Dedicated-stream symmetric-memory allreduce. The multi-stream warning remains unresolved, and the unvalidated experiment was deliberately reverted rather than integrated.
 
