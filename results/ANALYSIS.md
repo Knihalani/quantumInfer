@@ -37,6 +37,10 @@ A same-model control with no speculative rows ran at 53.9 tok/s code and 53.7 to
 
 The D3/C32/W3 code result is real target-model decode but not representative general throughput: the greedy output enters a perfect periodic token loop, which suffix/MTP branching is exceptionally good at verifying. Its chat result is non-degenerate. The benchmark harness now reports `tail_periodicity` for every saved stream so repeat-loop artefacts are explicit rather than hidden.
 
+### Plain-decode and static-batch controls
+
+The matched no-speculation single-user control is 50.3 tok/s on WikiText and 50.2 tok/s on Shakespeare, so D3/C32/W1 is 1.81x/1.36x faster on those non-degenerate controls; W3 is 1.76x/1.46x. Static exact-sampling batch decode (random 32-token prompts, 128 generated tokens, no continuous batching) reaches 175-176 aggregate tok/s at B4, 305-308 at B8, and 530-531 at B16 across the 8-GPU node.
+
 ## External competitor reference points
 
 These are published serving measurements, not controlled same-harness comparisons:
