@@ -735,7 +735,7 @@ class OnlineTree:
     Models without an MTP head: one shape (suffix + Jacobi chains)."""
 
     def __init__(self, m, Ds=(2, 3, 4, 5, 6), Ws=(1, 2, 3), C=8, J=0, T=0.0, uid=0, prior=4.0, dvocab=None,
-                 start=(3, 2), Cs=None, mask_ids=(), E=0, EW=1, Es=None, SN=4):
+                 start=(3, 2), Cs=None, mask_ids=(), E=0, EW=1, Es=None, SN=4, in_graph_suffix=False):
         if m.mtp is None:
             Ds, Ws = (0,), (1,)
         Cs = tuple(Cs) if Cs else ((0, C) if C else (0,))
@@ -744,7 +744,7 @@ class OnlineTree:
         Es = tuple(Es) if Es is not None else ((0, E) if E else (0,))
         self.cfgs = [(D, W, c, e) for D in Ds for W in Ws for c in Cs for e in Es]
         self.E = {c: SpecEngine(m, D=c[0], W=c[1], C=c[2], J=J, T=T, uid=uid, dvocab=dvocab, Wobs=max(Ws),
-                             mask_ids=mask_ids, E=c[3], EW=EW, SN=SN)
+                             mask_ids=mask_ids, E=c[3], EW=EW, SN=SN, in_graph_suffix=in_graph_suffix)
                   for c in self.cfgs}
         if max(Es):
             for e in self.E.values():
@@ -888,6 +888,8 @@ class OnlineTree:
         if Ea.J and Eb.J:
             Eb.tok[:, Eb.jac_rows[0]:Eb.jac_rows[0] + Eb.J] = Ea.tok[:, Ea.jac_rows[0]:Ea.jac_rows[0] + Ea.J]
         Eb.out, Eb.suf = Ea.out, Ea.suf
+        if Ea.gsuf and Eb.gsuf:
+            Eb.hist.copy_(Ea.hist)
         if Eb.E:  # echo drafts of the next pass come from the pass that just ran (Ea's rows / logits)
             Eb.zfrom = Ea
 
