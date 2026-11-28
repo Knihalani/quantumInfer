@@ -1,0 +1,17 @@
+{
+ "T0.0_J0_tok_per_pass": 1.0,
+ "T0.0_J6_tok_per_pass": 1.1470588235294117,
+ "T0.0_exact": true,
+ "T1.0_J0_tok_per_pass": 2.1666666666666665,
+ "T1.0_J6_tok_per_pass": 3.9,
+ "T1.0_exact": true,
+ "summary": {
+  "T0.0_J0_tok_per_pass": 1.0,
+  "T0.0_J6_tok_per_pass": 1.1470588235294117,
+  "T0.0_exact": true,
+  "T1.0_J0_tok_per_pass": 2.1666666666666665,
+  "T1.0_J6_tok_per_pass": 3.9,
+  "T1.0_exact": true
+ },
+ "job_s": 12.622508764266968
+}
