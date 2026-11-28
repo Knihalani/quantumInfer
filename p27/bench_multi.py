@@ -37,7 +37,7 @@ def main(rank=0, world=1, model=BG.SNAP, configs=None, reps=1, tag="multi", fast
             try:
                 eng = SP.SpecEngine(m, D=cfg.get("D", 3), C=cfg.get("C", 8), W=cfg.get("W", 1), T=T,
                                     uid=seq, E=cfg.get("E", 0), EW=cfg.get("EW", 1), SN=cfg.get("SN", 4),
-                                    dvocab=cfg.get("dvocab") or None, in_graph_suffix=cfg.get("in_graph_suffix", False))
+                                    dvocab=cfg.get("dvocab") or None, in_graph_suffix=cfg.get("in_graph_suffix", False), J=cfg.get("J", 0))
                 eng.capture(use_graph=True)
                 runs = []
                 for r in range(reps + 1):

@@ -147,7 +147,7 @@ def _save_partial(R, tag):
 
 
 def main(rank=0, world=1, model=SNAP, plan=None, smax=2048, B_alloc=1, expert_shard="ep_tp", reps=2, D=None, C=8,
-         tag="bench", load_only=False, fast=True, align_triton=False, ar32=True, fp8a8=False, E=0, EW=1, W=1, online=False, SN=4, dvocab=0, ODs=None, OCs=None, OEs=None, in_graph_suffix=False):
+         tag="bench", load_only=False, fast=True, align_triton=False, ar32=True, fp8a8=False, E=0, EW=1, W=1, online=False, SN=4, dvocab=0, ODs=None, OCs=None, OEs=None, in_graph_suffix=False, J=0):
     import pmodel
     import pblocks as PB
     import spec as SP
@@ -211,7 +211,7 @@ def main(rank=0, world=1, model=SNAP, plan=None, smax=2048, B_alloc=1, expert_sh
                                             start=(Dm, max(W, 1)))
                         eng.prepare(ids)
                     else:
-                        eng = SP.SpecEngine(m, D=Dm, C=C, W=W, T=T, uid=seq, E=E, EW=EW, SN=SN, dvocab=(dvocab or None), in_graph_suffix=in_graph_suffix)
+                        eng = SP.SpecEngine(m, D=Dm, C=C, W=W, T=T, uid=seq, E=E, EW=EW, SN=SN, dvocab=(dvocab or None), in_graph_suffix=in_graph_suffix, J=J)
                         eng.capture(use_graph=True)
                 runs = []
                 for r in range(reps + 1):
