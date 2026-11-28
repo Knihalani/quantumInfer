@@ -1,12 +1,36 @@
 {
   "name": "quantuminfer",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Installer and CLI bootstrap for quantumInfer, a quantum-inspired exact speculative LLM inference research engine",
   "type": "module",
-  "bin": { "quantuminfer": "./bin/quantuminfer.js" },
-  "files": ["bin", "engine", "p27", "c27", "data", "results", "README.md", "LICENSE"],
-  "keywords": ["llm", "inference", "speculative-decoding", "moe", "fp8", "cuda", "modal"],
-  "repository": { "type": "git", "url": "https://github.com/Knihalani/quantumInfer.git" },
+  "bin": {
+    "quantuminfer": "./bin/quantuminfer.js"
+  },
+  "files": [
+    "bin",
+    "engine",
+    "p27",
+    "c27",
+    "data",
+    "results",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "llm",
+    "inference",
+    "speculative-decoding",
+    "moe",
+    "fp8",
+    "cuda",
+    "modal"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Knihalani/quantumInfer.git"
+  },
   "license": "MIT",
-  "engines": { "node": ">=18" }
+  "engines": {
+    "node": ">=18"
+  }
 }
