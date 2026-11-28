@@ -30,6 +30,8 @@ A same-model control with no speculative rows ran at 53.9 tok/s code and 53.7 to
 |---|---:|---:|---:|
 | WikiText | 91.1 | 3.40 | 0.04 |
 | Shakespeare | 68.1 | 2.52 | 0.04 |
+| WikiText, W3 | 88.6 | 3.45 | n/a |
+| Shakespeare, W3 | 73.5 | 2.83 | n/a |
 
 ### Repeat-loop caveat
 
