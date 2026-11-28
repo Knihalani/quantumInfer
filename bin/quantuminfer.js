@@ -26,7 +26,7 @@ This npm package is a distribution/install CLI, not a JavaScript reimplementatio
 if (cmd === 'help' || cmd === '--help' || cmd === '-h') usage();
 else if (cmd === 'quickstart') {
   usage();
-  console.log('\nQuickstart:\n  npx quantuminfer install\n  cd quantumInfer/p27\n  modal run modal_p27.py --job t_align --gpus dev');
+  console.log('\nQuickstart:\n  python3 -m pip install modal torch --user\n  modal setup\n  npx quantuminfer install\n  cd quantumInfer/p27\n  modal run modal_p27.py --job t_align --gpus dev');
 } else if (cmd === 'install') {
   const dest = resolve(rest[0] || 'quantumInfer');
   if (existsSync(dest) && rest[0] !== '--force') {
@@ -38,11 +38,12 @@ else if (cmd === 'quickstart') {
     cpSync(join(root, x), join(dest, x), { recursive: true });
   }
   console.log(`Installed quantumInfer source to ${dest}`);
-  console.log('Next: cd quantumInfer/p27 && modal run modal_p27.py --job t_align --gpus dev');
+  console.log('Next: python3 -m pip install modal torch --user && modal setup');
+  console.log('Then: cd quantumInfer/p27 && modal run modal_p27.py --job t_align --gpus dev');
 } else if (cmd === 'doctor') {
   let ok = true;
   for (const x of ['python3', 'modal', 'git']) ok = sh(x, ['--version'], { stdio: 'pipe' }) && ok;
-  console.log(ok ? 'doctor: required CLI tools are present' : 'doctor: missing one or more of python3, modal, git');
+  console.log(ok ? 'doctor: required CLI tools are present' : 'doctor: missing python3, modal, or git; install with: python3 -m pip install modal --user && modal setup');
   process.exit(ok ? 0 : 1);
 } else if (cmd === 'bench') {
   const dir = resolve(rest[0] || 'quantumInfer');
