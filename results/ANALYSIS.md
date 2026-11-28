@@ -83,6 +83,8 @@ Same GLM-5.3 checkpoint, same Modal volume, same 8x NVIDIA B300 node shape, same
 
 Shape-specialized quantumInfer ratios against direct vLLM: 0.28x on code and 0.34x on chat. The fixed D3/C32 shape alone is 0.28x vLLM on code and 0.28x on chat. These are single-user research/decode numbers, not production continuous-batching throughput.
 
+The decisive comparison is acceptance versus pass cost. quantumInfer matches or slightly exceeds vLLM's measured target-verified acceptance (5.20 versus 5.10 tokens/pass on code; 3.70 versus 3.47 on chat with the best chat shape), but vLLM executes a pass in roughly 9.7-10.1ms versus roughly 31.7-35.2ms for the research engine. In other words, acceptance is no longer the bottleneck; production kernel, collective, and runtime efficiency is. The highest-value follow-up is therefore to port the measurement-record tree proposers onto a vLLM-class optimized runtime rather than to widen the speculative tree blindly.
+
 ## External competitor reference points
 
 These are published serving measurements, not controlled same-harness comparisons:
