@@ -77,6 +77,33 @@ Peak measured throughput across all their configurations is 19,950 tokens/s/GPU.
 
 These competitor numbers are high-concurrency serving totals, often FP4 or simulated-acceptance configurations. quantumInfer's current numbers are exact FP8 single-user decode across an 8-GPU node. Therefore quantumInfer should not yet be claimed as a serving-throughput winner; its current advantage is speculative-tree depth/acceptance research and exactness, while vLLM/SGLang/Dynamo remain far ahead as production serving systems.
 
+## Integration audit
+
+Integrated into the active GLM-5.3 path:
+
+1. Target-exact speculative verification and the deterministic 23-bit Gumbel measurement record, including the alias-free sequence/position record id.
+2. CUDA-graph replay of the whole speculative tree pass, including target measurement, MTP draft propagation, and acceptance-dependent extraction.
+3. GLM multi-token prediction heads, sibling branching, and vocabulary-truncated draft projection with the tensor-parallel row-order fix.
+4. Whole-context suffix chains with loop extrapolation, plus the new in-graph tensor-history suffix scan.
+5. Amplitude-echo proposals, fused Triton Gumbel top-k candidate generation, and the new in-graph echo path.
+6. Adaptive online tree selection over depth, sibling width, suffix length, and echo width, with shape-switch state handoff.
+7. FP8 block-dequantized tensor-core GEMM, split-K FP8 GEMM, and exact scale-per-block dequantization semantics.
+8. Capacity-free grouped MoE dispatch/align, parallel expert GEMM, fused weighted expert combine, and fused scaled-sigmoid routing.
+9. Mixed MLA attention fusion, TP/EP expert relayout, vocab-sharded LM head with gathered logits, and symmetric-memory one-shot allreduce.
+10. Static exact-sampling batching measurements through the same measurement record.
+
+Evaluated but not enabled by default:
+
+- Echo is exact and now nearly free structurally, but full-scale measurements remain slightly negative in the current GLM shape: T=1 host echo 73.2 tok/s versus 77.7 without echo; in-graph greedy echo 103.9/115.1 versus 106.3/116.7 without echo. It stays optional rather than being hidden overhead.
+- Wider MTP branching is workload-dependent: W3 is the best chat shape measured, while long suffix chains are better for repetitive code/text.
+- The 265 tok/s repeat-loop result is a real target-model stream but is excluded from headline claims because GLM entered a perfect periodic loop.
+
+Not yet ported to GLM-5.3:
+
+- Jacobi fixed-point chains and trajectory n-gram pools. Earlier 8B evidence showed roughly +10-12% at exact T=1 but little or no greedy gain; GLM porting is a T=1 follow-up rather than a headline-greedy priority.
+- Many-worlds shared-prompt batching and Collapse-style dynamic batch removal. They are serving/workload machinery rather than single-user decode innovations.
+- Dedicated-stream symmetric-memory allreduce. The multi-stream warning remains unresolved, and the unvalidated experiment was deliberately reverted rather than integrated.
+
 ## Key innovations integrated
 
 1. Target-exact tree verification: every emitted token is the target model measurement at its own prefix.
