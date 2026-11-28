@@ -1,2 +1,39 @@
 # quantumInfer
-Quantum-inspired exact speculative LLM inference engine with CUDA-graph FP8/MoE optimizations and GLM-5.3 Modal benchmarks
+
+Quantum-inspired exact speculative inference for large FP8 mixture-of-experts LLMs, with a GLM-5.3 Modal implementation.
+
+The engine combines target-exact speculative verification, multi-token prediction, whole-context suffix chains, amplitude-echo proposals, adaptive online tree selection, CUDA graph replay, block-FP8 tensor-core kernels, grouped MoE expert GEMMs, fused expert combine, and symmetric-memory tensor-parallel allreduce.
+
+## Layout
+
+- `engine/` — model-agnostic speculative decoding engine and core kernels.
+- `p27/` — GLM-5.3 model adapter, FP8/MoE kernels, Modal launcher, benchmarks, and microbenchmarks.
+- `results/` — measured benchmark artifacts.
+
+## Run on Modal
+
+Store the Hugging Face cache in a Modal volume named `qllm-big-vol` mounted at `/vol`, with GLM-5.3 present under HF's standard cache layout. Then:
+
+```bash
+cd p27
+modal run modal_p27.py --job bench_glm --gpus b300x8 \
+  --out out/res_glm.json \
+  --arg '{"plan":{"single":["code","chat"],"single_t1":[],"batched":[],"shared":[],"ttft":[]},"reps":2,"D":3,"C":32,"E":0,"EW":1,"W":1,"align_triton":true,"ar32":true}'
+```
+
+Validation jobs:
+
+```bash
+modal run modal_p27.py --job t_align --gpus dev
+modal run modal_p27.py --job t_fp8dense --gpus dev
+modal run modal_p27.py --job t_symm --gpus h100x2
+modal run modal_p27.py --job t_glm --gpus dev
+```
+
+## Exactness
+
+Speculative proposals only decide which tokens are tested. Every emitted token is produced by the target model's own measurement at its own prefix, so greedy output is exactly the target model's greedy stream and sampled output uses the same deterministic record field for exact sampling.
+
+## Status
+
+Research-grade inference engine, not yet a serving replacement for vLLM or SGLang. It currently emphasizes single-user/low-batch decode innovation and kernel-level measurement; continuous batching, OpenAI-compatible serving, broad model coverage, and production hardening are future work.
