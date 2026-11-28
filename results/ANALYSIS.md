@@ -16,6 +16,10 @@ All quantumInfer numbers are exact target-model decode measurements on Modal, FP
 
 The final authoritative repeated benchmark is `res_glm_final_c32_b300.json`: code 144.6 tok/s at 5.20 target-verified tokens/pass; chat 94.2 tok/s at 3.40 tokens/pass; zero runtime errors over three timed repetitions per case.
 
+### Direct-decode control and shape search
+
+A same-model control with no speculative rows ran at 53.9 tok/s code and 53.7 tok/s chat on 8x B300. In the final shape-search job, D3/C32 ran 93.2/104.8 tok/s, D3/C48 86.3/100.2, and hybrid echo variants were slower (78.9-88.6 code, 77.3-82.8 chat). These shape-search numbers are 128-token single-pass sweep measurements and are not directly comparable to the authoritative 256-token repeated benchmark above.
+
 ## External competitor reference points
 
 These are published serving measurements, not controlled same-harness comparisons:
@@ -45,4 +49,5 @@ These competitor numbers are high-concurrency serving totals, often FP4 or simul
 - Echo helps code but is not universally positive once its extra rows and host fill cost are included.
 - The full online rule was worse than the best fixed shape in the first GLM test, despite being theoretically attractive; host adaptation and shape switching are not free at this scale.
 - CUDA-graph timing exposed operations that look cheap eagerly but dominate captured decode: dispatch alignment, reduction glue, and collective latency.
+- Tiny reduction-order differences across tree widths can flip near-tie greedy tokens and lead to numerically valid but different token trajectories; speculative acceptance comparisons are therefore partly chaotic, not a clean scalar model property.
 - The wide-tree blocker was a hidden 31-row ancestor bitmask limit, not a model-quality or speculative-decoding limit.
