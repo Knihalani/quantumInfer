@@ -486,8 +486,8 @@ class SpecEngine:
         self.tok[0, self.suf_rows[0]:self.suf_rows[0] + self.C].copy_(torch.from_numpy(row), non_blocking=True)
 
     def _fill_echo(self):
-        if self.E and CUDA and self.graph is not None:
-            return  # captured into the pass graph by _echo_body
+        if self.E and CUDA and self.graph is not None and self.zfrom is None:
+            return  # captured into the pass graph by _echo_body; cross-shape handoff still needs one host fill
         """Amplitude echo: draft row at depth d holds the token at absolute position lens + d.  The previous pass
         measured target logits z at the tree row whose position was lens + d - 1 (its own measurement was the
         committed token, its logits the target's best estimate of this position).  Re-measuring that estimate
