@@ -34,7 +34,7 @@ else if (cmd === 'quickstart') {
     process.exit(1);
   }
   mkdirSync(dest, { recursive: true });
-  for (const x of ['engine', 'p27', 'data', 'results', 'README.md', 'LICENSE']) {
+  for (const x of ['engine', 'p27', 'c27', 'data', 'results', 'README.md', 'LICENSE']) {
     cpSync(join(root, x), join(dest, x), { recursive: true });
   }
   console.log(`Installed quantumInfer source to ${dest}`);
