@@ -24,6 +24,7 @@ The engine is classical CUDA inference organized around measurement semantics. T
 | D3/C32 fixed tree | 144.6 | 94.2 | authoritative repeated benchmark; 148.3/96.6 in the later one-load comparison |
 | D4/C8/W3 + truncated draft vocab | 106.3 | 116.7 | best chat shape in the one-load comparison |
 | D3/C32/W3 repeat-loop case | 265.4 | 95.9 | code output entered a perfect periodic loop; not representative |
+| vLLM 0.34 MTP5 FP8-KV direct | 525.5 | 344.1 | same 8x B300/harness; FP8 KV favors vLLM |
 
 See `results/ANALYSIS.md` for controls, competitor context, caveats, and the full artifact list.
 
