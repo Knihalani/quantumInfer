@@ -935,7 +935,7 @@ def _route_fn(x, wr, bias, k: int, sigmoid: bool, renorm: bool, rscale: float, n
     z = F.linear(x.float(), wr)  # (R, E) fp32
     if x.is_cuda and n_group == 1:
         from kernels import moe_router
-        return moe_router(z, k, sigmoid, bias, renorm, rscale)
+        return moe_router(z, k, sigmoid, bias, renorm and k > 1, rscale)
     sc = torch.sigmoid(z) if sigmoid else torch.softmax(z, -1)
     ch = sc + bias[None] if bias is not None else sc
     E = wr.shape[0]
