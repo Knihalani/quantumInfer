@@ -1,0 +1,6 @@
+Metadata-Version: 2.4
+Name: quantum-infer-vllm
+Version: 0.2.0
+Summary: quantumInfer hybrid MTP/suffix/Jacobi speculative proposer plugin for vLLM
+Requires-Python: >=3.10
+Requires-Dist: vllm>=0.34.0

@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quantum-infer-vllm"
+version = "0.2.0"
+description = "quantumInfer hybrid MTP/suffix/Jacobi speculative proposer plugin for vLLM"
+requires-python = ">=3.10"
+dependencies = ["vllm>=0.34.0"]
+
+[project.entry-points."vllm.general_plugins"]
+quantum_infer = "quantum_infer_vllm:quantum_infer_plugin"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["quantum_infer_vllm*"]
