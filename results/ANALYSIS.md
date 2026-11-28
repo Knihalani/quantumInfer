@@ -68,6 +68,7 @@ These are broader quantum-inspired inference findings that motivated the GLM des
 - Energy did not follow FLOPs. Speculative engines sometimes executed 1.7-4.8x more FLOPs per emitted token yet used fewer joules, because energy tracked weight reads and elapsed time more closely than arithmetic count.
 - Exact KV state had a measured lossless floor around 66-69% of bf16 bytes; recompute and lossy-proposal routes did not yield a 10x exact-memory win for 128-token turns.
 - A research cold-start engine for Qwen3-8B reached first token in 1.46s median from an empty container using a static CUDA binary and streamed lossless weights, versus 28.9s for the fastest measured vLLM cold-start configuration. That design is not yet ported to GLM-5.3.
+- On the same Modal GLM-5.3 checkpoint volume, the custom parallel loader initialized the multi-shape quantumInfer benchmark in 128.7s, while vLLM 0.34.0 reported 873.0s just to load weights (before warmup): about 6.8x faster cold weight loading for quantumInfer.
 - On GLM-5.3 itself, verify-pass cost is nearly flat for modest tree widths but not free at 32+ rows: workload-dependent tree shape selection matters more than simply maximizing speculative width.
 
 ## External competitor reference points
