@@ -50,10 +50,10 @@ pip install ./vllm_plugin
 vllm serve zai-org/GLM-5.3 \
   --tensor-parallel-size 8 \
   --kv-cache-dtype fp8 \
-  --speculative-config '{"method":"quantum","num_speculative_tokens":12,"enable_adaptive_verification":true}'
+  --speculative-config '{"method":"quantum","num_speculative_tokens":12,"enable_adaptive_verification":true,"speculator_options":{"mtp_len":2,"jacobi":1,"suffix":1,"mix":"tail"}}'
 ```
 
-Useful proposer environment knobs: `QUANTUM_MTP_LEN` (default 5), `QUANTUM_JACOBI=0/1`, `QUANTUM_SUFFIX=0/1`, and `QUANTUM_MIX=tail|confidence`.
+Useful proposer knobs, accepted either as `speculator_options` keys or environment variables: `mtp_len`/`QUANTUM_MTP_LEN` (default 5), `jacobi`/`QUANTUM_JACOBI`, `suffix`/`QUANTUM_SUFFIX`, `measurements`/`QUANTUM_MEAS`, and `mix`/`QUANTUM_MIX` (`tail` or `confidence`).
 
 ## Run on Modal
 
