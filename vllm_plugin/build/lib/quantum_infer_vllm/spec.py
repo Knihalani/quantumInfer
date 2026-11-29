@@ -77,6 +77,7 @@ def _measurement_ring_kwargs(obj):
         "ring_pos": obj.ring_pos,
         "ring_ctx": obj.ring_ctx,
         "token_ids": obj.req_states.all_token_ids.gpu,
+        "cascade_rounds": getattr(obj, "cascade_rounds", 1),
     }
 
 
@@ -180,6 +181,7 @@ class QuantumSpeculator(MTPSpeculator):
         self.fused_memory = opt("fused_memory", "QUANTUM_FUSED_MEMORY", 1, int) != 0
         self.use_measurement_ring = opt("measurement_ring", "QUANTUM_MEAS_RING", 1, int) != 0
         self.measurement_ring_mult = opt("measurement_ring_mult", "QUANTUM_MEAS_RING_MULT", 4, int)
+        self.cascade_rounds = opt("cascade_rounds", "QUANTUM_CASCADE_ROUNDS", 1, int)
         self.use_measurement_field = opt("measurement_field", "QUANTUM_MEAS_FIELD", 0, int) != 0
         self.field_min_conf = opt("field_min_conf", "QUANTUM_FIELD_MIN_CONF", 0.55, float)
         self.field_rounds = opt("field_rounds", "QUANTUM_FIELD_ROUNDS", 2, int)
@@ -767,6 +769,7 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         self.fused_memory = opt("fused_memory", "QUANTUM_FUSED_MEMORY", 1, int) != 0
         self.use_measurement_ring = opt("measurement_ring", "QUANTUM_MEAS_RING", 1, int) != 0
         self.measurement_ring_mult = opt("measurement_ring_mult", "QUANTUM_MEAS_RING_MULT", 4, int)
+        self.cascade_rounds = opt("cascade_rounds", "QUANTUM_CASCADE_ROUNDS", 1, int)
         self.use_measurement_field = opt("measurement_field", "QUANTUM_MEAS_FIELD", 0, int) != 0
         self.field_min_conf = opt("field_min_conf", "QUANTUM_FIELD_MIN_CONF", 0.55, float)
         self.field_rounds = opt("field_rounds", "QUANTUM_FIELD_ROUNDS", 2, int)

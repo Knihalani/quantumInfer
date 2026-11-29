@@ -46,6 +46,7 @@ try:
         jacobi_ucb,
         amplitude_weight,
         branch_margin,
+        cascade_rounds,
         USE_MEAS: tl.constexpr,
         USE_RING: tl.constexpr,
         USE_RING_CTX: tl.constexpr,
@@ -159,7 +160,16 @@ try:
             # runner-up, use that resonance to collapse the low-margin branch.
             resonate = use_meas & (alt >= 0) & (bmarg < branch_margin) & (alt == old_tok)
             jac = tl.where(resonate, alt, jac)
-        live = coherent & (use_meas | (valid_draft & ~use_meas))
+        # Draft replay is inherently one-epoch and must agree with the previous
+        # chain. Absolute ring measurements instead carry the exact causal context
+        # that produced them, so older persistent measurements are not incorrectly
+        # gated by a newer unrelated previous chain.
+        draft_live = coherent & valid_draft
+        if USE_RING and USE_RING_CTX:
+            meas_live = use_meas
+        else:
+            meas_live = coherent & use_meas
+        live = meas_live | (draft_live & ~use_meas)
         ok = live & (jac >= 0)
         if WRITE_HORIZON:
             horizon = tl.sum((use_meas & coherent & active).to(tl.int32), axis=0)
@@ -194,6 +204,44 @@ try:
         tl.store(dptr, tl.where(ok, jac, old_tok), mask=active)
         tl.store(cptr, tl.where(ok, jconf, old_conf), mask=active)
         tl.store(jacobi_mask_ptr + req * mask_stride + pos, ok.to(tl.int1), mask=active)
+
+        if USE_RING and USE_RING_CTX:
+            # Causal cascade: memory writes are simultaneous, so an upstream branch
+            # collapse can invalidate the two-token context under which a deeper
+            # measurement was captured. Re-check the mutated chain and conservatively
+            # revert invalid downstream memory. Reversion-only dynamics cannot
+            # oscillate, so a tiny number of rounds reaches a stable causal prefix.
+            target_abs = cur + pos - 1
+            ring_index = target_abs % ring_width
+            stored_ctx = tl.load(ring_ctx_ptr + req * ring_width + ring_index,
+                                 mask=active, other=-1)
+            for _cascade in range(0, cascade_rounds):
+                tl.debug_barrier()
+                x1 = cur + pos - 2
+                x2 = cur + pos - 1
+                d1 = x1 - cur
+                d2 = x2 - cur
+                c1_commit = tl.load(token_ids_ptr + req * token_ids_stride + x1,
+                                    mask=active & (x1 >= 0) & (x1 < cur), other=-1)
+                c1_draft = tl.load(drafts_ptr + b * drafts_stride + d1,
+                                   mask=active & (d1 >= 0) & (d1 < outer_k), other=-1)
+                c1 = tl.where(x1 < cur, c1_commit, c1_draft).to(tl.int64)
+                c2_commit = tl.load(token_ids_ptr + req * token_ids_stride + x2,
+                                    mask=active & (x2 >= 0) & (x2 < cur), other=-1)
+                c2_draft = tl.load(drafts_ptr + b * drafts_stride + d2,
+                                   mask=active & (d2 >= 0) & (d2 < outer_k), other=-1)
+                c2 = tl.where(x2 < cur, c2_commit, c2_draft).to(tl.int64)
+                updated_ctx = (c1 + 1) * 1000003 + (c2 + 1)
+                bad = ok & use_meas & (stored_ctx != updated_ctx)
+                ok = ok & (~bad)
+                tl.store(dptr, tl.where(ok, jac, old_tok), mask=active)
+                tl.store(cptr, tl.where(ok, jconf, old_conf), mask=active)
+                tl.store(jacobi_mask_ptr + req * mask_stride + pos,
+                         ok.to(tl.int1), mask=active)
+
+        # The kernel writes drafts above and rereads them for publication; make the
+        # write visible within the program before the read.
+        tl.debug_barrier()
 
         # Publish the final mixed chain as next step's retrospective draft state.
         # This is fused here so the host does not launch a second torch copy kernel.
@@ -246,6 +294,7 @@ try:
         ring_pos: torch.Tensor | None = None,
         ring_ctx: torch.Tensor | None = None,
         token_ids: torch.Tensor | None = None,
+        cascade_rounds: int = 1,
     ) -> None:
         """Fused GPU implementation of the quantum memory tail/update hot path."""
         n = drafts.shape[0]
@@ -308,6 +357,7 @@ try:
             float(jacobi_ucb),
             float(amplitude_weight),
             float(branch_margin),
+            int(cascade_rounds),
             USE_MEAS=use_measurements,
             USE_RING=use_ring,
             USE_RING_CTX=use_ring_ctx,
