@@ -126,6 +126,7 @@ class QuantumSpeculator(MTPSpeculator):
         self.probe_period = opt("probe_period", "QUANTUM_PROBE_PERIOD", 0, int)
         self.probe_width = opt("probe_width", "QUANTUM_PROBE_WIDTH", 2, int)
         self.probe_confidence = opt("probe_confidence", "QUANTUM_PROBE_CONFIDENCE", 0.95, float)
+        self.probe_adaptive = opt("probe_adaptive", "QUANTUM_PROBE_ADAPTIVE", 1, int) != 0
         if self.memory_bypass:
             # Double-buffered pinned CPU gates let the host use last step's eligibility
             # without synchronizing on the current step's GPU confidence computation.
@@ -555,7 +556,12 @@ class QuantumSpeculator(MTPSpeculator):
                     idx, outer_k)
         if self.probe_period > 0:
             self.probe_phase[idx] += 1
-            phase = (self.probe_phase[idx] % self.probe_period) == 0
+            period = torch.full_like(self.probe_phase[idx], self.probe_period)
+            if self.probe_adaptive:
+                # Long accepted jumps invalidate more retrospective memory, so the
+                # waveform shortens; rejections leave fresh measurements and wait longer.
+                period = (period - num_sampled.to(torch.int32)).clamp_min(1)
+            phase = (self.probe_phase[idx] % period) == 0
             probe_pos = self.pos_arange[:outer_k].unsqueeze(0) >= max(outer_k - self.probe_width, 1)
             boost = phase.unsqueeze(1) & probe_pos
             cur_conf = self.draft_token_confidence_probs[:n, :outer_k]
@@ -643,6 +649,7 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         self.probe_period = opt("probe_period", "QUANTUM_PROBE_PERIOD", 0, int)
         self.probe_width = opt("probe_width", "QUANTUM_PROBE_WIDTH", 2, int)
         self.probe_confidence = opt("probe_confidence", "QUANTUM_PROBE_CONFIDENCE", 0.95, float)
+        self.probe_adaptive = opt("probe_adaptive", "QUANTUM_PROBE_ADAPTIVE", 1, int) != 0
         self.memory_stream = None
         self.memory_event = None
         if self.suffix is not None and device.type == "cuda" and self.memory_stream_enabled:
@@ -962,7 +969,12 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                     idx, outer_k)
         if self.probe_period > 0:
             self.probe_phase[idx] += 1
-            phase = (self.probe_phase[idx] % self.probe_period) == 0
+            period = torch.full_like(self.probe_phase[idx], self.probe_period)
+            if self.probe_adaptive:
+                # Long accepted jumps invalidate more retrospective memory, so the
+                # waveform shortens; rejections leave fresh measurements and wait longer.
+                period = (period - num_sampled.to(torch.int32)).clamp_min(1)
+            phase = (self.probe_phase[idx] % period) == 0
             probe_pos = self.pos_arange[:outer_k].unsqueeze(0) >= max(outer_k - self.probe_width, 1)
             boost = phase.unsqueeze(1) & probe_pos
             cur_conf = self.draft_token_confidence_probs[:n, :outer_k]
