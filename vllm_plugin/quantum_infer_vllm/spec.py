@@ -446,6 +446,13 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         self.match_prior = torch.tensor([0.20, 0.30, 0.45, 0.55, 0.65, 0.72, 0.82, 0.90, 0.95],
                                         device=device, dtype=torch.float32)
         self.match_prior_alpha = float(os.environ.get("QUANTUM_MATCH_PRIOR_ALPHA", "8"))
+        self.match_prior_scale = float(os.environ.get("QUANTUM_MATCH_PRIOR_SCALE", "1"))
+        self.memory_stream_enabled = opt("memory_stream", "QUANTUM_MEMORY_STREAM", 1, int) != 0
+        self.memory_stream = None
+        self.memory_event = None
+        if self.suffix is not None and device.type == "cuda" and self.memory_stream_enabled:
+            self.memory_stream = torch.cuda.Stream(device=device)
+            self.memory_event = torch.cuda.Event()
         self.measurements = torch.full((self.max_num_reqs, K + 1), -1, dtype=torch.int64, device=device)
         self.jacobi_mask = torch.zeros((self.max_num_reqs, K), dtype=torch.bool, device=device)
         self.jacobi_stats = torch.zeros((K, 2), dtype=torch.float32, device=device)
@@ -482,6 +489,23 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                 dummy_run=False, skip_attn_for_dummy_run=False, mm_inputs=None,
                 is_profile=False, num_speculative_tokens=None):
         outer_k = self.num_speculative_steps if num_speculative_tokens is None else num_speculative_tokens
+        n0 = input_batch.num_reqs
+        pre_sd = None
+        memory_async = False
+        if (self.suffix is not None and not dummy_run and not is_profile
+                and n0 <= self.suffix_max_batch and self.memory_stream is not None
+                and not torch.cuda.is_current_stream_capturing()):
+            current_stream = torch.cuda.current_stream(device)
+            self.memory_stream.wait_stream(current_stream)
+            with torch.cuda.stream(self.memory_stream):
+                pre_sd = self.suffix.propose(
+                    input_batch, attn_metadata, slot_mappings, last_hidden_states, aux_hidden_states,
+                    num_sampled, num_rejected, last_sampled, next_prefill_tokens, temperature, seeds,
+                    dp_sync_state=dp_sync_state, dummy_run=dummy_run,
+                    skip_attn_for_dummy_run=skip_attn_for_dummy_run, mm_inputs=mm_inputs,
+                    is_profile=is_profile, num_speculative_tokens=outer_k)
+            self.memory_event.record(self.memory_stream)
+            memory_async = True
         drafts = super().propose(
             input_batch, attn_metadata, slot_mappings, last_hidden_states, aux_hidden_states,
             num_sampled, num_rejected, last_sampled, next_prefill_tokens, temperature, seeds,
@@ -506,8 +530,10 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
             self.jacobi_stats[:, 0] += hit.sum(dim=0).float()
             self.jacobi_stats[:, 1] += observed.sum(dim=0).float()
             self.jacobi_mask[idx, :] = False
+        if memory_async:
+            torch.cuda.current_stream(device).wait_event(self.memory_event)
         if self.suffix is not None and n <= self.suffix_max_batch:
-            sd = self.suffix.propose(
+            sd = pre_sd if pre_sd is not None else self.suffix.propose(
                 input_batch, attn_metadata, slot_mappings, last_hidden_states, aux_hidden_states,
                 num_sampled, num_rejected, last_sampled, next_prefill_tokens, temperature, seeds,
                 dp_sync_state=dp_sync_state, dummy_run=dummy_run,
