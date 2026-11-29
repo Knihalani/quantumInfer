@@ -1,0 +1,172 @@
+"""Low-level fused memory-proposal kernels.
+
+The Python/PyTorch fallback in spec.py is intentionally exact but launches many
+small tensor operations. These Triton kernels fuse the fixed-point memory tail,
+confidence update, Jacobi mask update, and previous-chain publication into one
+small GPU kernel per request row.
+"""
+import torch
+
+try:
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _quantum_memory_tail_kernel(
+        drafts_ptr,  # [B,K] int64, batch rows; mutated
+        conf_ptr,  # [B,K] fp32, batch rows; mutated
+        prev_drafts_ptr,  # [R,K] int64, persistent rows; read then updated
+        measurements_ptr,  # [R,K+1] int64
+        margins_ptr,  # [R,K+1] fp32
+        total_len_ptr,  # [R] int32/int64
+        prev_len_ptr,  # [R] int64, persistent rows; updated
+        idx_mapping_ptr,  # [B] int32/int64
+        jstats_ptr,  # [K,2] fp32
+        jacobi_mask_ptr,  # [R,K] bool/uint8
+        drafts_stride,
+        conf_stride,
+        prev_stride,
+        meas_stride,
+        mask_stride,
+        outer_k,
+        K,
+        tail_start,
+        jacobi_prior,
+        prior_alpha,
+        jacobi_ucb,
+        amplitude_weight,
+        USE_MEAS: tl.constexpr,
+        USE_AMPLITUDE: tl.constexpr,
+        K_PO2: tl.constexpr,
+    ):
+        b = tl.program_id(0).to(tl.int64)
+        req = tl.load(idx_mapping_ptr + b).to(tl.int64)
+        cur = tl.load(total_len_ptr + req).to(tl.int64)
+        old = tl.load(prev_len_ptr + req).to(tl.int64)
+        shift = cur - old
+        shift = tl.minimum(tl.maximum(shift, 0), K - 1)
+
+        pos = tail_start + tl.arange(0, K_PO2).to(tl.int64)
+        active = pos < outer_k
+        src = pos + shift
+        positive = shift > 0
+        valid_draft = active & positive & (src < K)
+        valid_meas = active & positive & (src <= K)
+
+        draft_index = tl.minimum(src, K - 1)
+        old_draft = tl.load(
+            prev_drafts_ptr + req * prev_stride + draft_index,
+            mask=valid_draft,
+            other=-1,
+        )
+        meas_index = tl.minimum(src, K)
+        if USE_MEAS:
+            meas = tl.load(
+                measurements_ptr + req * meas_stride + meas_index,
+                mask=valid_meas,
+                other=-1,
+            )
+            use_meas = valid_meas & (meas >= 0)
+        else:
+            meas = tl.zeros_like(old_draft) - 1
+            use_meas = valid_meas & (meas >= 0)
+        jac = tl.where(use_meas, meas, old_draft)
+        live = use_meas | (valid_draft & ~use_meas)
+        ok = live & (jac >= 0)
+
+        hit = tl.load(jstats_ptr + pos * 2, mask=active, other=0.0)
+        obs = tl.load(jstats_ptr + pos * 2 + 1, mask=active, other=0.0)
+        jconf = (hit + jacobi_prior * prior_alpha) / (obs + prior_alpha)
+        if jacobi_ucb != 0.0:
+            jconf = jconf + jacobi_ucb / tl.sqrt(obs + 1.0)
+            jconf = tl.minimum(jconf, 0.99)
+        if USE_AMPLITUDE:
+            marg = tl.load(
+                margins_ptr + req * meas_stride + meas_index,
+                mask=valid_meas,
+                other=0.0,
+            )
+            amp = 1.0 / (1.0 + tl.exp(-(marg - 1.5) * 1.5))
+            amp = tl.minimum(tl.maximum(amp, 1e-3), 0.99)
+            jc_safe = tl.maximum(jconf, 1e-3)
+            jconf = tl.exp((1.0 - amplitude_weight) * tl.log(jc_safe)
+                           + amplitude_weight * tl.log(amp))
+
+        dptr = drafts_ptr + b * drafts_stride + pos
+        cptr = conf_ptr + b * conf_stride + pos
+        old_tok = tl.load(dptr, mask=active, other=-1)
+        old_conf = tl.load(cptr, mask=active, other=0.0)
+        tl.store(dptr, tl.where(ok, jac, old_tok), mask=active)
+        tl.store(cptr, tl.where(ok, jconf, old_conf), mask=active)
+        tl.store(jacobi_mask_ptr + req * mask_stride + pos, ok.to(tl.int1), mask=active)
+
+        # Publish the final mixed chain as next step's retrospective draft state.
+        # This is fused here so the host does not launch a second torch copy kernel.
+        copy_pos = tl.arange(0, K_PO2).to(tl.int64)
+        copy_active = copy_pos < outer_k
+        final_tok = tl.load(drafts_ptr + b * drafts_stride + copy_pos,
+                            mask=copy_active, other=-1)
+        tl.store(prev_drafts_ptr + req * prev_stride + copy_pos, final_tok,
+                 mask=copy_active)
+        tl.store(prev_len_ptr + req, cur)
+
+    def quantum_memory_tail_fused(
+        drafts: torch.Tensor,
+        conf: torch.Tensor,
+        prev_drafts: torch.Tensor,
+        measurements: torch.Tensor,
+        margins: torch.Tensor,
+        total_len: torch.Tensor,
+        prev_len: torch.Tensor,
+        idx_mapping: torch.Tensor,
+        jacobi_stats: torch.Tensor,
+        jacobi_mask: torch.Tensor,
+        outer_k: int,
+        tail_start: int,
+        jacobi_prior: float,
+        prior_alpha: float,
+        jacobi_ucb: float = 0.0,
+        amplitude_weight: float = 0.5,
+        use_measurements: bool = True,
+        use_amplitude: bool = False,
+    ) -> None:
+        """Fused GPU implementation of the quantum memory tail/update hot path."""
+        n = drafts.shape[0]
+        K = prev_drafts.shape[1]
+        if n == 0 or tail_start >= outer_k:
+            return
+        _quantum_memory_tail_kernel[(n,)](
+            drafts,
+            conf,
+            prev_drafts,
+            measurements,
+            margins,
+            total_len,
+            prev_len,
+            idx_mapping,
+            jacobi_stats,
+            jacobi_mask,
+            drafts.stride(0),
+            conf.stride(0),
+            prev_drafts.stride(0),
+            measurements.stride(0),
+            jacobi_mask.stride(0),
+            outer_k,
+            K,
+            tail_start,
+            float(jacobi_prior),
+            float(prior_alpha),
+            float(jacobi_ucb),
+            float(amplitude_weight),
+            USE_MEAS=use_measurements,
+            USE_AMPLITUDE=use_amplitude,
+            K_PO2=triton.next_power_of_2(max(K, 1)),
+            num_warps=1,
+        )
+
+    TRITON_MEMORY_AVAILABLE = True
+except Exception:  # pragma: no cover
+    TRITON_MEMORY_AVAILABLE = False
+
+    def quantum_memory_tail_fused(*args, **kwargs):
+        raise RuntimeError("Triton memory kernel is unavailable")

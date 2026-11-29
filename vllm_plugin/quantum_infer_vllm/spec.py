@@ -12,6 +12,15 @@ from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
 from vllm.v1.worker.gpu.spec_decode.speculator_config import register_speculative_method
 from vllm.v1.worker.gpu.spec_decode.suffix.speculator import SuffixSpeculator
 
+try:
+    from .memory_kernels import TRITON_MEMORY_AVAILABLE, quantum_memory_tail_fused
+except Exception:
+    try:
+        from memory_kernels import TRITON_MEMORY_AVAILABLE, quantum_memory_tail_fused
+    except Exception:
+        TRITON_MEMORY_AVAILABLE = False
+        quantum_memory_tail_fused = None
+
 
 _MEASUREMENTS = None
 _MEASUREMENT_MARGINS = None
@@ -76,6 +85,7 @@ class QuantumSpeculator(MTPSpeculator):
         self.memory_bypass = opt("memory_bypass", "QUANTUM_MEMORY_BYPASS", 0, int) != 0
         self.bypass_min_survival = opt("bypass_min_survival", "QUANTUM_BYPASS_MIN_SURVIVAL", 0.25, float)
         self.memory_stream_enabled = opt("memory_stream", "QUANTUM_MEMORY_STREAM", 1, int) != 0
+        self.fused_memory = opt("fused_memory", "QUANTUM_FUSED_MEMORY", 1, int) != 0
         if self.memory_bypass:
             # Double-buffered pinned CPU gates let the host use last step's eligibility
             # without synchronizing on the current step's GPU confidence computation.
@@ -353,7 +363,20 @@ class QuantumSpeculator(MTPSpeculator):
                 drafts[:, mtp_k:outer_k] = sd[:n, mtp_k:outer_k]
                 self.draft_token_confidence_probs[:n, mtp_k:outer_k] = (
                     self.suffix.draft_token_confidence_probs[:n, mtp_k:outer_k])
-        if self.use_jacobi and mtp_k < outer_k:
+        fused_memory_applied = False
+        if (self.use_jacobi and mtp_k < outer_k and self.fused_memory
+                and TRITON_MEMORY_AVAILABLE and drafts.is_cuda):
+            quantum_memory_tail_fused(
+                drafts[:, :outer_k], self.draft_token_confidence_probs[:n, :outer_k],
+                self.prev_drafts, self.measurements, self.measurement_margins,
+                self.req_states.total_len.gpu, self.prev_len, idx,
+                self.jacobi_stats, self.jacobi_mask,
+                outer_k=outer_k, tail_start=max(mtp_k, 1),
+                jacobi_prior=self.jacobi_prior, prior_alpha=self.jacobi_prior_alpha,
+                jacobi_ucb=self.jacobi_ucb, amplitude_weight=self.amplitude_weight,
+                use_measurements=self.use_measurements, use_amplitude=self.use_amplitude)
+            fused_memory_applied = True
+        if self.use_jacobi and mtp_k < outer_k and not fused_memory_applied:
             cur = self.req_states.total_len.gpu[idx].long()
             oldlen = self.prev_len[idx]
             shift = (cur - oldlen).clamp(0, K - 1)
@@ -393,8 +416,9 @@ class QuantumSpeculator(MTPSpeculator):
                 ok, jconf_grid,
                 self.draft_token_confidence_probs[:n, tail])
             self.jacobi_mask[idx, tail] = self.jacobi_mask[idx, tail] | ok
-        self.prev_drafts[idx, :outer_k] = drafts[:, :outer_k]
-        self.prev_len[idx] = self.req_states.total_len.gpu[idx].long()
+        if not fused_memory_applied:
+            self.prev_drafts[idx, :outer_k] = drafts[:, :outer_k]
+            self.prev_len[idx] = self.req_states.total_len.gpu[idx].long()
         if self.use_measurements:
             # Measurements belong to one verification epoch. Positions trimmed by
             # adaptive verification must not reappear later as stale fixed-point guesses.
@@ -460,6 +484,7 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         self.match_prior_alpha = float(os.environ.get("QUANTUM_MATCH_PRIOR_ALPHA", "8"))
         self.match_prior_scale = float(os.environ.get("QUANTUM_MATCH_PRIOR_SCALE", "1"))
         self.memory_stream_enabled = opt("memory_stream", "QUANTUM_MEMORY_STREAM", 1, int) != 0
+        self.fused_memory = opt("fused_memory", "QUANTUM_FUSED_MEMORY", 1, int) != 0
         self.memory_stream = None
         self.memory_event = None
         if self.suffix is not None and device.type == "cuda" and self.memory_stream_enabled:
@@ -476,6 +501,7 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
             self._bypass_last_slot = -1
             self._bypass_locked = set()
         self.measurements = torch.full((self.max_num_reqs, K + 1), -1, dtype=torch.int64, device=device)
+        self.measurement_margins = torch.zeros((self.max_num_reqs, K + 1), dtype=torch.float32, device=device)
         self.jacobi_mask = torch.zeros((self.max_num_reqs, K), dtype=torch.bool, device=device)
         self.jacobi_stats = torch.zeros((K, 2), dtype=torch.float32, device=device)
         self.jacobi_prior = float(os.environ.get("QUANTUM_JACOBI_PRIOR", "0.55"))
@@ -658,7 +684,19 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                     self.suffix.draft_token_confidence_probs[:n, dlen:outer_k])
         if drafts is None:
             raise RuntimeError("quantumd memory bypass requires adaptive verification confidences")
-        if self.use_jacobi and dlen < outer_k:
+        fused_memory_applied = False
+        if (self.use_jacobi and dlen < outer_k and self.fused_memory
+                and TRITON_MEMORY_AVAILABLE and drafts.is_cuda):
+            quantum_memory_tail_fused(
+                drafts[:, :outer_k], self.draft_token_confidence_probs[:n, :outer_k],
+                self.prev_drafts, self.measurements, self.measurement_margins,
+                self.req_states.total_len.gpu, self.prev_len, idx,
+                self.jacobi_stats, self.jacobi_mask,
+                outer_k=outer_k, tail_start=max(dlen, 1),
+                jacobi_prior=self.jacobi_prior, prior_alpha=self.jacobi_prior_alpha,
+                use_measurements=self.use_measurements, use_amplitude=False)
+            fused_memory_applied = True
+        if self.use_jacobi and dlen < outer_k and not fused_memory_applied:
             cur = self.req_states.total_len.gpu[idx].long()
             shift = (cur - self.prev_len[idx]).clamp(0, K - 1)
             src = self.pos_arange[:outer_k].unsqueeze(0) + shift.unsqueeze(1)
@@ -681,8 +719,9 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
             self.draft_token_confidence_probs[:n, tail] = torch.where(
                 ok, jgrid, self.draft_token_confidence_probs[:n, tail])
             self.jacobi_mask[idx, tail] = self.jacobi_mask[idx, tail] | ok
-        self.prev_drafts[idx, :outer_k] = drafts[:, :outer_k]
-        self.prev_len[idx] = self.req_states.total_len.gpu[idx].long()
+        if not fused_memory_applied:
+            self.prev_drafts[idx, :outer_k] = drafts[:, :outer_k]
+            self.prev_len[idx] = self.req_states.total_len.gpu[idx].long()
         if self.use_measurements:
             self.measurements.fill_(-1)
         return drafts
