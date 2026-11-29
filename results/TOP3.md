@@ -49,6 +49,13 @@ True target-overlapped drafting is architecturally impossible in the unmodified 
 - `pytest vllm_plugin/tests/test_universe.py`: 7 passed.
 - No GPU benchmark has run after these changes because Modal spend remains blocked.
 
+
+## CPU-emulated GPU behavioral validation
+
+`quantum_infer_vllm.cpu_simulation` now emulates exact target measurement streams, memory-only verification, MTP+memory execution, stream-overlap cost accounting, and branching-universe collapse on CPU. It is a control-flow/cost model, not a substitute for CUDA benchmarking.
+
+Current validation: 10/10 tests pass (`test_universe.py` plus `test_cpu_simulation.py`). The emulated zero-draft, MTP-memory, and branching outputs exactly match direct target-measurement baselines. In the cost model, moving memory scanning off the critical path reduces simulated zero-draft pass time from 10.45ms to 10.0ms and MTP+memory pass time from 12.85ms to 12.4ms under the default cost assumptions; those are architecture-validating numbers, not hardware benchmark claims.
+
 ## Armed GPU comparison
 
 When the spend limit is raised, the first matrix should be:
