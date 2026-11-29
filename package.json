@@ -1,6 +1,6 @@
 {
   "name": "quantuminfer",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Installer and CLI bootstrap for quantumInfer: quantum-inspired speculative inference plus a production vLLM plugin",
   "type": "module",
   "bin": {
