@@ -231,3 +231,28 @@ def test_probe_waveform_kernel_adapts_period_and_width():
         quantum_probe_waveform(conf2, phase2, idx, ns_reject, 8, 6, 2, 0.95, adaptive=True)
     assert int(phase2[0]) == 0
     assert torch.all(conf2[:, 5:] == 0.95)
+
+
+def test_measurement_coherence_requires_matching_causal_context():
+    K, outer = 12, 10
+    meas = torch.full((1, K + 1), -1, dtype=torch.int64)
+    meas[0, 3] = 50
+    margins = torch.zeros(1, K + 1)
+    total = torch.tensor([1], dtype=torch.int64)
+    plen = torch.zeros(1, dtype=torch.int64)
+    idx = torch.zeros(1, dtype=torch.int64)
+    stats = torch.ones(K, 2)
+    mask = torch.zeros(1, K, dtype=torch.bool)
+
+    def run(coherent):
+        drafts = torch.full((1, K), 20, dtype=torch.int64)
+        conf = torch.full((1, K), 0.2)
+        prev = torch.full((1, K), 20 if coherent else 21, dtype=torch.int64)
+        quantum_memory_tail_fused(drafts[:, :outer], conf[:, :outer], prev, meas.clone(), margins,
+                                  total, plen.clone(), idx, stats, mask.clone(), outer_k=outer,
+                                  tail_start=2, jacobi_prior=.55, prior_alpha=8,
+                                  use_measurements=True, use_coherence=True)
+        return int(drafts[0, 2])
+
+    assert run(True) == 50
+    assert run(False) == 20

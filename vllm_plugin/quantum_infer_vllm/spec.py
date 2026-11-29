@@ -33,6 +33,21 @@ _MEASUREMENT_MARGINS = None
 _MEASUREMENT_ALT = None
 
 
+def _causal_coherence_mask(drafts, prev_drafts, idx, src, shift, outer_k, K):
+    """Positions whose short causal prefix still matches the memory chain."""
+    pos = torch.arange(outer_k, device=drafts.device).unsqueeze(0)
+    coherent = (shift.unsqueeze(1) > 0) & (pos < outer_k)
+    for t in (1, 2):
+        cur_index = pos - t
+        prev_index = src - t
+        valid = coherent & (cur_index >= 0) & (prev_index >= 0) & (prev_index < K)
+        ctok = torch.gather(drafts, 1, cur_index.clamp_min(0))
+        ptok = torch.gather(prev_drafts[idx], 1, prev_index.clamp(0, K - 1))
+        bad = valid & ((ctok < 0) | (ptok < 0) | (ctok != ptok))
+        coherent = coherent & ~bad
+    return coherent
+
+
 def _runnerup_resonance(jac_tail, drafts_tail, measurement_alt, measurement_margins,
                         idx, src, use_meas, tail, branch_margin):
     """Use independent-proposal agreement to resolve low-margin measurement ties."""
@@ -124,6 +139,7 @@ class QuantumSpeculator(MTPSpeculator):
         self.field_rounds = opt("field_rounds", "QUANTUM_FIELD_ROUNDS", 2, int)
         self.use_branch_memory = opt("branch_memory", "QUANTUM_BRANCH_MEMORY", 0, int) != 0
         self.branch_margin = opt("branch_margin", "QUANTUM_BRANCH_MARGIN", 1.5, float)
+        self.use_memory_coherence = opt("memory_coherence", "QUANTUM_MEMORY_COHERENCE", 1, int) != 0
         self.probe_period = opt("probe_period", "QUANTUM_PROBE_PERIOD", 0, int)
         self.probe_width = opt("probe_width", "QUANTUM_PROBE_WIDTH", 2, int)
         self.probe_confidence = opt("probe_confidence", "QUANTUM_PROBE_CONFIDENCE", 0.95, float)
@@ -321,6 +337,7 @@ class QuantumSpeculator(MTPSpeculator):
                             use_measurements=self.use_measurements,
                             use_amplitude=self.use_amplitude,
                             use_branch=self.use_branch_memory,
+                            use_coherence=self.use_memory_coherence,
                             branch_margin=self.branch_margin,
                             measurement_alt=self.measurement_alt)
                         fused_bypass_memory = True
@@ -341,6 +358,10 @@ class QuantumSpeculator(MTPSpeculator):
                             use_meas = valid_meas & (jac_meas >= 0)
                             jac = torch.where(use_meas, jac_meas, jac)
                             live = use_meas | (valid_draft & ~use_meas)
+                            if self.use_memory_coherence:
+                                live = live & _causal_coherence_mask(drafts, self.prev_drafts, idx, src, shift, outer_k, K)
+                        if self.use_memory_coherence:
+                            live = live & _causal_coherence_mask(drafts, self.prev_drafts, idx, src, shift, outer_k, K)
                         js = self.jacobi_stats[:outer_k, :]
                         jc = ((js[:, 0] + self.jacobi_prior * self.jacobi_prior_alpha)
                               / (js[:, 1] + self.jacobi_prior_alpha))
@@ -506,7 +527,8 @@ class QuantumSpeculator(MTPSpeculator):
                 jacobi_prior=self.jacobi_prior, prior_alpha=self.jacobi_prior_alpha,
                 jacobi_ucb=self.jacobi_ucb, amplitude_weight=self.amplitude_weight,
                 use_measurements=self.use_measurements, use_amplitude=self.use_amplitude,
-                use_branch=self.use_branch_memory, branch_margin=self.branch_margin,
+                use_branch=self.use_branch_memory,
+                use_coherence=self.use_memory_coherence, branch_margin=self.branch_margin,
                 measurement_alt=self.measurement_alt)
             fused_memory_applied = True
         if self.use_jacobi and mtp_k < outer_k and not fused_memory_applied:
@@ -527,6 +549,8 @@ class QuantumSpeculator(MTPSpeculator):
                 use_meas = valid_meas & (jac_meas >= 0)
                 jac = torch.where(use_meas, jac_meas, jac)
                 live = use_meas | (valid_draft & ~use_meas)
+                if self.use_memory_coherence:
+                    live = live & _causal_coherence_mask(drafts, self.prev_drafts, idx, src, shift, outer_k, K)
             # Fixed-point history is most useful beyond the learned MTP prefix. It only
             # overwrites suffix slots where it actually has a live retrospective guess.
             tail = slice(max(mtp_k, 1), outer_k)
@@ -537,6 +561,8 @@ class QuantumSpeculator(MTPSpeculator):
                     idx, src, use_meas, tail, self.branch_margin)
             ok = live[:, tail] & (jact >= 0)
             drafts[:, tail] = torch.where(ok, jact, drafts[:, tail])
+            if self.use_memory_coherence:
+                live = live & _causal_coherence_mask(drafts, self.prev_drafts, idx, src, shift, outer_k, K)
             jstats = self.jacobi_stats[tail, :]
             jconf = ((jstats[:, 0] + self.jacobi_prior * self.jacobi_prior_alpha)
                      / (jstats[:, 1] + self.jacobi_prior_alpha))
@@ -671,6 +697,7 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         self.field_rounds = opt("field_rounds", "QUANTUM_FIELD_ROUNDS", 2, int)
         self.use_branch_memory = opt("branch_memory", "QUANTUM_BRANCH_MEMORY", 0, int) != 0
         self.branch_margin = opt("branch_margin", "QUANTUM_BRANCH_MARGIN", 1.5, float)
+        self.use_memory_coherence = opt("memory_coherence", "QUANTUM_MEMORY_COHERENCE", 1, int) != 0
         self.probe_period = opt("probe_period", "QUANTUM_PROBE_PERIOD", 0, int)
         self.probe_width = opt("probe_width", "QUANTUM_PROBE_WIDTH", 2, int)
         self.probe_confidence = opt("probe_confidence", "QUANTUM_PROBE_CONFIDENCE", 0.95, float)
@@ -870,6 +897,7 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                                 use_measurements=self.use_measurements,
                                 use_amplitude=self.use_amplitude,
                                 use_branch=self.use_branch_memory,
+                                use_coherence=self.use_memory_coherence,
                                 branch_margin=self.branch_margin,
                                 measurement_alt=self.measurement_alt)
                             fused_bypass_memory = True
@@ -893,6 +921,10 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                                                 & (alt == drafts))
                                     jac = torch.where(resonate, alt, jac)
                                 live = use_meas | (valid_draft & ~use_meas)
+                                if self.use_memory_coherence:
+                                    live = live & _causal_coherence_mask(drafts, self.prev_drafts, idx, src, shift, outer_k, K)
+                            if self.use_memory_coherence:
+                                live = live & _causal_coherence_mask(drafts, self.prev_drafts, idx, src, shift, outer_k, K)
                             js = self.jacobi_stats[:outer_k, :]
                             jc = ((js[:, 0] + self.jacobi_prior * self.jacobi_prior_alpha)
                                   / (js[:, 1] + self.jacobi_prior_alpha))
@@ -962,7 +994,8 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                 outer_k=outer_k, tail_start=max(dlen, 1),
                 jacobi_prior=self.jacobi_prior, prior_alpha=self.jacobi_prior_alpha,
                 use_measurements=self.use_measurements, use_amplitude=False,
-                use_branch=self.use_branch_memory, branch_margin=self.branch_margin,
+                use_branch=self.use_branch_memory,
+                use_coherence=self.use_memory_coherence, branch_margin=self.branch_margin,
                 measurement_alt=self.measurement_alt)
             fused_memory_applied = True
         if self.use_jacobi and dlen < outer_k and not fused_memory_applied:
@@ -978,6 +1011,8 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                 use_meas = valid_meas & (jac_meas >= 0)
                 jac = torch.where(use_meas, jac_meas, jac)
                 live = use_meas | (valid_draft & ~use_meas)
+                if self.use_memory_coherence:
+                    live = live & _causal_coherence_mask(drafts, self.prev_drafts, idx, src, shift, outer_k, K)
             tail = slice(max(dlen, 1), outer_k)
             jact = jac[:, tail]
             if self.use_branch_memory and self.use_measurements:
@@ -986,6 +1021,8 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                     idx, src, use_meas, tail, self.branch_margin)
             ok = live[:, tail] & (jact >= 0)
             drafts[:, tail] = torch.where(ok, jact, drafts[:, tail])
+            if self.use_memory_coherence:
+                live = live & _causal_coherence_mask(drafts, self.prev_drafts, idx, src, shift, outer_k, K)
             js = self.jacobi_stats[tail, :]
             jc = ((js[:, 0] + self.jacobi_prior * self.jacobi_prior_alpha)
                   / (js[:, 1] + self.jacobi_prior_alpha))

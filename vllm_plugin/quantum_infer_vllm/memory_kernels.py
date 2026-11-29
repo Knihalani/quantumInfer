@@ -39,6 +39,7 @@ try:
         branch_margin,
         USE_MEAS: tl.constexpr,
         USE_BRANCH: tl.constexpr,
+        USE_COHERENCE: tl.constexpr,
         USE_AMPLITUDE: tl.constexpr,
         CLEAR_MEAS: tl.constexpr,
         K_PO2: tl.constexpr,
@@ -77,6 +78,20 @@ try:
         dptr = drafts_ptr + b * drafts_stride + pos
         old_tok = tl.load(dptr, mask=active, other=-1)
         jac = tl.where(use_meas, meas, old_draft)
+        coherent = active & positive
+        if USE_COHERENCE:
+            # Causal replay is valid only when the current chain still resembles
+            # the counterfactual chain that produced the retrospective memory.
+            for t in tl.static_range(1, 3):
+                cur_index = pos - t
+                prev_index = src - t
+                cmask = active & positive & (cur_index >= 0) & (prev_index >= 0) & (prev_index < K)
+                ctok = tl.load(drafts_ptr + b * drafts_stride + cur_index,
+                               mask=cmask, other=-1)
+                ptok = tl.load(prev_drafts_ptr + req * prev_stride + prev_index,
+                               mask=cmask, other=-1)
+                bad = cmask & ((ctok < 0) | (ptok < 0) | (ctok != ptok))
+                coherent = coherent & (~bad)
         if USE_BRANCH:
             alt = tl.load(
                 alt_ptr + req * meas_stride + meas_index,
@@ -93,7 +108,7 @@ try:
             # runner-up, use that resonance to collapse the low-margin branch.
             resonate = use_meas & (alt >= 0) & (bmarg < branch_margin) & (alt == old_tok)
             jac = tl.where(resonate, alt, jac)
-        live = use_meas | (valid_draft & ~use_meas)
+        live = coherent & (use_meas | (valid_draft & ~use_meas))
         ok = live & (jac >= 0)
 
         hit = tl.load(jstats_ptr + pos * 2, mask=active, other=0.0)
@@ -160,6 +175,7 @@ try:
         use_measurements: bool = True,
         use_amplitude: bool = False,
         use_branch: bool = False,
+        use_coherence: bool = False,
         branch_margin: float = 1.5,
         clear_measurements: bool = True,
         measurement_alt: torch.Tensor | None = None,
@@ -198,6 +214,7 @@ try:
             float(branch_margin),
             USE_MEAS=use_measurements,
             USE_BRANCH=use_branch,
+            USE_COHERENCE=use_coherence,
             USE_AMPLITUDE=use_amplitude,
             CLEAR_MEAS=clear_measurements,
             K_PO2=triton.next_power_of_2(max(K, 1)),
