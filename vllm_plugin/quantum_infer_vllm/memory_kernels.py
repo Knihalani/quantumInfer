@@ -218,6 +218,7 @@ try:
         vocab,
         WRITE_MARGINS: tl.constexpr,
         WRITE_ALT: tl.constexpr,
+        NEED_TOP2: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
@@ -234,21 +235,21 @@ try:
                         mask=offs < vocab, other=-3.4e38).to(tl.float32)
             bm1 = tl.max(x, axis=0)
             bi1 = start + tl.argmax(x, axis=0).to(tl.int64)
-            x2 = tl.where(offs == bi1, -3.4e38, x)
-            bm2 = tl.max(x2, axis=0)
-            bi2 = start + tl.argmax(x2, axis=0).to(tl.int64)
-
             take_new = bm1 > best1
-            low_val = tl.where(take_new, best1, bm1)
-            low_id = tl.where(take_new, id1, bi1)
             nb1 = tl.where(take_new, bm1, best1)
             nid1 = tl.where(take_new, bi1, id1)
-            c = low_val >= best2
-            sec_val = tl.where(c, low_val, best2)
-            sec_id = tl.where(c, low_id, id2)
-            c2 = sec_val >= bm2
-            best2 = tl.where(c2, sec_val, bm2)
-            id2 = tl.where(c2, sec_id, bi2)
+            if NEED_TOP2:
+                x2 = tl.where(offs == bi1, -3.4e38, x)
+                bm2 = tl.max(x2, axis=0)
+                bi2 = start + tl.argmax(x2, axis=0).to(tl.int64)
+                low_val = tl.where(take_new, best1, bm1)
+                low_id = tl.where(take_new, id1, bi1)
+                c = low_val >= best2
+                sec_val = tl.where(c, low_val, best2)
+                sec_id = tl.where(c, low_id, id2)
+                c2 = sec_val >= bm2
+                best2 = tl.where(c2, sec_val, bm2)
+                id2 = tl.where(c2, sec_id, bi2)
             best1 = nb1
             id1 = nid1
 
@@ -283,6 +284,7 @@ try:
             logits.stride(0), int(num_steps), int(logits.shape[-1]),
             WRITE_MARGINS=margins is not measurements,
             WRITE_ALT=alt is not measurements,
+            NEED_TOP2=(margins is not measurements) or (alt is not measurements),
             BLOCK=block,
             num_warps=4,
         )

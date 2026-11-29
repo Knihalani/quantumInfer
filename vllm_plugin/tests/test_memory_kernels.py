@@ -181,3 +181,16 @@ def test_capture_measurement_top2_kernel_matches_torch():
     assert torch.equal(meas.view(-1)[flat], top2.indices[:, 0])
     assert torch.equal(alt.view(-1)[flat], top2.indices[:, 1])
     assert torch.allclose(marg.view(-1)[flat], top2.values[:, 0] - top2.values[:, 1], atol=1e-5)
+
+
+def test_capture_measurement_argmax_only_mode():
+    from quantum_infer_vllm.memory_kernels import capture_measurement_top2
+    torch.manual_seed(8)
+    rows, vocab, R, K = 4, 313, 2, 5
+    logits = torch.randn(rows, vocab)
+    idx = torch.tensor([0, 1, 1, 0], dtype=torch.int64)
+    pos = torch.tensor([0, 2, 4, 3], dtype=torch.int64)
+    meas = torch.full((R, K + 1), -1, dtype=torch.int64)
+    capture_measurement_top2(logits, idx, pos, meas, None, None, K, block=64)
+    flat = idx * (K + 1) + pos
+    assert torch.equal(meas.view(-1)[flat], logits.argmax(dim=-1))
