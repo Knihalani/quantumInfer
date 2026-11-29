@@ -65,3 +65,16 @@ def test_tree_positions_and_ancestor_mask():
     assert not bool(mask[3, 0])
     paths = root_paths(topo)
     assert paths[3] == [1, 3]
+
+
+def test_universe_coverage_estimator_learns_and_plans():
+    from quantum_infer_vllm.universe import UniverseCoverageEstimator
+    est = UniverseCoverageEstimator(depth=3, width=2, prior_alpha=1.0)
+    # rank-2 candidate saves depth 1 repeatedly, so width-2 coverage must rise.
+    for _ in range(8):
+        est.observe(0, [10, 20], 20)
+    cov = est.coverage()
+    assert cov[0, 1] > cov[0, 0]
+    topo, score = est.plan(node_budget=4, max_width=2)
+    assert topo.num_nodes <= 4
+    assert score > 0

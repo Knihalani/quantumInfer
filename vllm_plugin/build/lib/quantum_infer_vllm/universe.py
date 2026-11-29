@@ -332,3 +332,45 @@ def root_paths(topology: TreeTopology) -> list[list[int]]:
             p = parents[p]
         paths.append(list(reversed(path)))
     return paths
+
+
+class UniverseCoverageEstimator:
+    """Online empirical-Bayes estimator for ranked parallel-universe coverage.
+
+    It learns P(target token is among the first r ranked candidates) per depth.
+    The estimator is exactness-neutral because it only chooses verification
+    geometry; the collapse still emits target measurements only.
+    """
+
+    def __init__(self, depth: int, width: int, prior_alpha: float = 4.0, device=None):
+        self.depth = depth
+        self.width = width
+        self.prior_alpha = prior_alpha
+        self.hits = torch.zeros((depth, width), dtype=torch.float32, device=device)
+        self.trials = torch.zeros((depth,), dtype=torch.float32, device=device)
+
+    def observe(self, depth_index: int, ranked_tokens, target_token: int) -> None:
+        if not 0 <= depth_index < self.depth:
+            raise ValueError("depth out of range")
+        ranked = [int(x) for x in ranked_tokens[: self.width]]
+        target = int(target_token)
+        self.trials[depth_index] += 1
+        for rank, token in enumerate(ranked):
+            if token == target:
+                self.hits[depth_index, rank:] += 1
+                return
+
+    def coverage(self) -> torch.Tensor:
+        alpha = self.prior_alpha
+        # Weakly decreasing rank prior: rank1 starts at 0.65, each additional
+        # candidate contributes half the remaining uncertainty mass.
+        pri = []
+        for r in range(self.width):
+            pri.append(min(0.99, 0.65 + (1.0 - 0.65) * (1.0 - 0.5 ** (r + 1))))
+        prior = torch.tensor(pri, dtype=torch.float32, device=self.hits.device).unsqueeze(0)
+        return (self.hits + prior * alpha) / (self.trials.unsqueeze(1) + alpha)
+
+    def plan(self, node_budget: int, max_width: int | None = None) -> tuple[TreeTopology, float]:
+        return optimize_branching_topology(
+            self.coverage(), node_budget=node_budget, max_width=max_width or self.width
+        )
