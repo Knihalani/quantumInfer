@@ -555,13 +555,14 @@ class QuantumSpeculator(MTPSpeculator):
                     drafts[:, :outer_k], self.draft_token_confidence_probs[:n, :outer_k],
                     idx, outer_k)
         if self.probe_period > 0:
-            self.probe_phase[idx] += 1
-            period = torch.full_like(self.probe_phase[idx], self.probe_period)
+            next_phase = self.probe_phase[idx] + 1
+            period = torch.full_like(next_phase, self.probe_period)
             if self.probe_adaptive:
                 # Long accepted jumps invalidate more retrospective memory, so the
                 # waveform shortens; rejections leave fresh measurements and wait longer.
                 period = (period - num_sampled.to(torch.int32)).clamp_min(1)
-            phase = (self.probe_phase[idx] % period) == 0
+            phase = (next_phase % period) == 0
+            self.probe_phase[idx] = torch.where(phase, torch.zeros_like(next_phase), next_phase)
             probe_pos = self.pos_arange[:outer_k].unsqueeze(0) >= max(outer_k - self.probe_width, 1)
             boost = phase.unsqueeze(1) & probe_pos
             cur_conf = self.draft_token_confidence_probs[:n, :outer_k]
@@ -968,13 +969,14 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                     drafts[:, :outer_k], self.draft_token_confidence_probs[:n, :outer_k],
                     idx, outer_k)
         if self.probe_period > 0:
-            self.probe_phase[idx] += 1
-            period = torch.full_like(self.probe_phase[idx], self.probe_period)
+            next_phase = self.probe_phase[idx] + 1
+            period = torch.full_like(next_phase, self.probe_period)
             if self.probe_adaptive:
                 # Long accepted jumps invalidate more retrospective memory, so the
                 # waveform shortens; rejections leave fresh measurements and wait longer.
                 period = (period - num_sampled.to(torch.int32)).clamp_min(1)
-            phase = (self.probe_phase[idx] % period) == 0
+            phase = (next_phase % period) == 0
+            self.probe_phase[idx] = torch.where(phase, torch.zeros_like(next_phase), next_phase)
             probe_pos = self.pos_arange[:outer_k].unsqueeze(0) >= max(outer_k - self.probe_width, 1)
             boost = phase.unsqueeze(1) & probe_pos
             cur_conf = self.draft_token_confidence_probs[:n, :outer_k]
