@@ -358,7 +358,7 @@ class QuantumSpeculator(MTPSpeculator):
                 and not is_profile and n <= self.suffix_max_batch
                 and self.memory_stream is not None
                 and not torch.cuda.is_current_stream_capturing()):
-            current_stream = torch.cuda.current_stream(device)
+            current_stream = torch.cuda.current_stream(self.device)
             self.memory_stream.wait_stream(current_stream)
             with torch.cuda.stream(self.memory_stream):
                 pre_sd = self.suffix.propose(
@@ -390,7 +390,7 @@ class QuantumSpeculator(MTPSpeculator):
         if mtp_k < outer_k:
             drafts[:, mtp_k:outer_k] = -1
         if memory_async:
-            torch.cuda.current_stream(device).wait_event(self.memory_event)
+            torch.cuda.current_stream(self.device).wait_event(self.memory_event)
         if self.suffix is not None and n <= self.suffix_max_batch:
             sd = pre_sd if pre_sd is not None else self.suffix.propose(
                 input_batch, attn_metadata, slot_mappings, last_hidden_states, aux_hidden_states,
@@ -723,7 +723,7 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         if (self.suffix is not None and not dummy_run and not is_profile
                 and n0 <= self.suffix_max_batch and self.memory_stream is not None
                 and not torch.cuda.is_current_stream_capturing()):
-            current_stream = torch.cuda.current_stream(device)
+            current_stream = torch.cuda.current_stream(self.device)
             self.memory_stream.wait_stream(current_stream)
             with torch.cuda.stream(self.memory_stream):
                 pre_sd = self.suffix.propose(
@@ -762,7 +762,7 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
             self.jacobi_stats[:, 1] += observed.sum(dim=0).float()
             self.jacobi_mask[idx, :] = False
         if memory_async:
-            torch.cuda.current_stream(device).wait_event(self.memory_event)
+            torch.cuda.current_stream(self.device).wait_event(self.memory_event)
         if self.suffix is not None and n <= self.suffix_max_batch:
             sd = pre_sd if pre_sd is not None else self.suffix.propose(
                 input_batch, attn_metadata, slot_mappings, last_hidden_states, aux_hidden_states,
