@@ -563,7 +563,16 @@ class QuantumSpeculator(MTPSpeculator):
                 period = (period - num_sampled.to(torch.int32)).clamp_min(1)
             phase = (next_phase % period) == 0
             self.probe_phase[idx] = torch.where(phase, torch.zeros_like(next_phase), next_phase)
-            probe_pos = self.pos_arange[:outer_k].unsqueeze(0) >= max(outer_k - self.probe_width, 1)
+            pos = self.pos_arange[:outer_k].unsqueeze(0)
+            if self.probe_adaptive:
+                # Rejection-heavy horizons need wider probes; long jumps already
+                # measure many positions and only need a narrow horizon probe.
+                width = torch.full_like(num_sampled.to(torch.int32), self.probe_width)
+                width = width + (num_sampled <= 1).to(torch.int32) - (num_sampled >= 4).to(torch.int32)
+                width = width.clamp(1, self.probe_width + 2)
+            else:
+                width = torch.full_like(num_sampled.to(torch.int32), self.probe_width)
+            probe_pos = pos >= (outer_k - width).clamp_min(1).unsqueeze(1)
             boost = phase.unsqueeze(1) & probe_pos
             cur_conf = self.draft_token_confidence_probs[:n, :outer_k]
             self.draft_token_confidence_probs[:n, :outer_k] = torch.where(
@@ -977,7 +986,16 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                 period = (period - num_sampled.to(torch.int32)).clamp_min(1)
             phase = (next_phase % period) == 0
             self.probe_phase[idx] = torch.where(phase, torch.zeros_like(next_phase), next_phase)
-            probe_pos = self.pos_arange[:outer_k].unsqueeze(0) >= max(outer_k - self.probe_width, 1)
+            pos = self.pos_arange[:outer_k].unsqueeze(0)
+            if self.probe_adaptive:
+                # Rejection-heavy horizons need wider probes; long jumps already
+                # measure many positions and only need a narrow horizon probe.
+                width = torch.full_like(num_sampled.to(torch.int32), self.probe_width)
+                width = width + (num_sampled <= 1).to(torch.int32) - (num_sampled >= 4).to(torch.int32)
+                width = width.clamp(1, self.probe_width + 2)
+            else:
+                width = torch.full_like(num_sampled.to(torch.int32), self.probe_width)
+            probe_pos = pos >= (outer_k - width).clamp_min(1).unsqueeze(1)
             boost = phase.unsqueeze(1) & probe_pos
             cur_conf = self.draft_token_confidence_probs[:n, :outer_k]
             self.draft_token_confidence_probs[:n, :outer_k] = torch.where(
