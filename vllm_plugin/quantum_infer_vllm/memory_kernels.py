@@ -299,7 +299,58 @@ except Exception:  # pragma: no cover
     def capture_measurement_top2(*args, **kwargs):
         raise RuntimeError("Triton memory kernel is unavailable")
 
+    def quantum_probe_waveform(*args, **kwargs):
+        raise RuntimeError("Triton memory kernel is unavailable")
+
 try:
+
+    @triton.jit
+    def _quantum_probe_waveform_kernel(
+        conf_ptr, phase_ptr, idx_mapping_ptr, num_sampled_ptr,
+        conf_stride, outer_k, probe_period, probe_width, probe_confidence,
+        ADAPTIVE: tl.constexpr, K_PO2: tl.constexpr,
+    ):
+        b = tl.program_id(0).to(tl.int64)
+        req = tl.load(idx_mapping_ptr + b).to(tl.int64)
+        next_phase = tl.load(phase_ptr + req).to(tl.int32) + 1
+        ns = tl.load(num_sampled_ptr + b).to(tl.int32)
+        period = tl.full((), probe_period, tl.int32)
+        width = tl.full((), probe_width, tl.int32)
+        if ADAPTIVE:
+            period = tl.maximum(period - ns, 1)
+            width = width + (ns <= 1).to(tl.int32) - (ns >= 4).to(tl.int32)
+            width = tl.minimum(tl.maximum(width, 1), probe_width + 2)
+        fire = (next_phase % period) == 0
+        tl.store(phase_ptr + req, tl.where(fire, 0, next_phase))
+        pos = tl.arange(0, K_PO2).to(tl.int64)
+        active = pos < outer_k
+        cutoff = tl.maximum(outer_k - width, 1).to(tl.int64)
+        deep = active & (pos >= cutoff) & fire
+        cptr = conf_ptr + b * conf_stride + pos
+        old = tl.load(cptr, mask=deep, other=0.0)
+        tl.store(cptr, tl.maximum(old, probe_confidence), mask=deep)
+
+    def quantum_probe_waveform(
+        conf: torch.Tensor,
+        phase: torch.Tensor,
+        idx_mapping: torch.Tensor,
+        num_sampled: torch.Tensor,
+        outer_k: int,
+        probe_period: int,
+        probe_width: int,
+        probe_confidence: float,
+        adaptive: bool = True,
+    ) -> None:
+        n = conf.shape[0]
+        if n == 0 or probe_period <= 0:
+            return
+        K = conf.shape[1]
+        _quantum_probe_waveform_kernel[(n,)](
+            conf, phase, idx_mapping, num_sampled,
+            conf.stride(0), int(outer_k), int(probe_period), int(probe_width),
+            float(probe_confidence), ADAPTIVE=adaptive,
+            K_PO2=triton.next_power_of_2(max(K, 1)), num_warps=1)
+
     @triton.jit
     def _quantum_suffix_tail_kernel(
         drafts_ptr,  # [B,K] int64 output chain; tail mutated

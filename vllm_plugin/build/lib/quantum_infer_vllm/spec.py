@@ -13,16 +13,17 @@ from vllm.v1.worker.gpu.spec_decode.speculator_config import register_speculativ
 from vllm.v1.worker.gpu.spec_decode.suffix.speculator import SuffixSpeculator
 
 try:
-    from .memory_kernels import TRITON_MEMORY_AVAILABLE, quantum_memory_tail_fused, quantum_suffix_tail_fused, capture_measurement_top2
+    from .memory_kernels import TRITON_MEMORY_AVAILABLE, quantum_memory_tail_fused, quantum_suffix_tail_fused, capture_measurement_top2, quantum_probe_waveform
     from .measurement_field import TRITON_FIELD_AVAILABLE, ContextMeasurementField
 except Exception:
     try:
-        from memory_kernels import TRITON_MEMORY_AVAILABLE, quantum_memory_tail_fused, quantum_suffix_tail_fused, capture_measurement_top2
+        from memory_kernels import TRITON_MEMORY_AVAILABLE, quantum_memory_tail_fused, quantum_suffix_tail_fused, capture_measurement_top2, quantum_probe_waveform
         from measurement_field import TRITON_FIELD_AVAILABLE, ContextMeasurementField
     except Exception:
         TRITON_MEMORY_AVAILABLE = False
         quantum_memory_tail_fused = None
         capture_measurement_top2 = None
+        quantum_probe_waveform = None
         TRITON_FIELD_AVAILABLE = False
         ContextMeasurementField = None
 
@@ -555,28 +556,35 @@ class QuantumSpeculator(MTPSpeculator):
                     drafts[:, :outer_k], self.draft_token_confidence_probs[:n, :outer_k],
                     idx, outer_k)
         if self.probe_period > 0:
-            next_phase = self.probe_phase[idx] + 1
-            period = torch.full_like(next_phase, self.probe_period)
-            if self.probe_adaptive:
-                # Long accepted jumps invalidate more retrospective memory, so the
-                # waveform shortens; rejections leave fresh measurements and wait longer.
-                period = (period - num_sampled.to(torch.int32)).clamp_min(1)
-            phase = (next_phase % period) == 0
-            self.probe_phase[idx] = torch.where(phase, torch.zeros_like(next_phase), next_phase)
-            pos = self.pos_arange[:outer_k].unsqueeze(0)
-            if self.probe_adaptive:
-                # Rejection-heavy horizons need wider probes; long jumps already
-                # measure many positions and only need a narrow horizon probe.
-                width = torch.full_like(num_sampled.to(torch.int32), self.probe_width)
-                width = width + (num_sampled <= 1).to(torch.int32) - (num_sampled >= 4).to(torch.int32)
-                width = width.clamp(1, self.probe_width + 2)
+            if TRITON_MEMORY_AVAILABLE and self.draft_token_confidence_probs.is_cuda:
+                quantum_probe_waveform(
+                    self.draft_token_confidence_probs[:n, :outer_k],
+                    self.probe_phase, idx, num_sampled, outer_k,
+                    self.probe_period, self.probe_width, self.probe_confidence,
+                    adaptive=self.probe_adaptive)
             else:
-                width = torch.full_like(num_sampled.to(torch.int32), self.probe_width)
-            probe_pos = pos >= (outer_k - width).clamp_min(1).unsqueeze(1)
-            boost = phase.unsqueeze(1) & probe_pos
-            cur_conf = self.draft_token_confidence_probs[:n, :outer_k]
-            self.draft_token_confidence_probs[:n, :outer_k] = torch.where(
-                boost, cur_conf.clamp_min(self.probe_confidence), cur_conf)
+                next_phase = self.probe_phase[idx] + 1
+                period = torch.full_like(next_phase, self.probe_period)
+                if self.probe_adaptive:
+                    # Long accepted jumps invalidate more retrospective memory, so the
+                    # waveform shortens; rejections leave fresh measurements and wait longer.
+                    period = (period - num_sampled.to(torch.int32)).clamp_min(1)
+                phase = (next_phase % period) == 0
+                self.probe_phase[idx] = torch.where(phase, torch.zeros_like(next_phase), next_phase)
+                pos = self.pos_arange[:outer_k].unsqueeze(0)
+                if self.probe_adaptive:
+                    # Rejection-heavy horizons need wider probes; long jumps already
+                    # measure many positions and only need a narrow horizon probe.
+                    width = torch.full_like(num_sampled.to(torch.int32), self.probe_width)
+                    width = width + (num_sampled <= 1).to(torch.int32) - (num_sampled >= 4).to(torch.int32)
+                    width = width.clamp(1, self.probe_width + 2)
+                else:
+                    width = torch.full_like(num_sampled.to(torch.int32), self.probe_width)
+                probe_pos = pos >= (outer_k - width).clamp_min(1).unsqueeze(1)
+                boost = phase.unsqueeze(1) & probe_pos
+                cur_conf = self.draft_token_confidence_probs[:n, :outer_k]
+                self.draft_token_confidence_probs[:n, :outer_k] = torch.where(
+                    boost, cur_conf.clamp_min(self.probe_confidence), cur_conf)
         if not fused_memory_applied or field_active:
             self.prev_drafts[idx, :outer_k] = drafts[:, :outer_k]
             self.prev_len[idx] = self.req_states.total_len.gpu[idx].long()
@@ -978,28 +986,35 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                     drafts[:, :outer_k], self.draft_token_confidence_probs[:n, :outer_k],
                     idx, outer_k)
         if self.probe_period > 0:
-            next_phase = self.probe_phase[idx] + 1
-            period = torch.full_like(next_phase, self.probe_period)
-            if self.probe_adaptive:
-                # Long accepted jumps invalidate more retrospective memory, so the
-                # waveform shortens; rejections leave fresh measurements and wait longer.
-                period = (period - num_sampled.to(torch.int32)).clamp_min(1)
-            phase = (next_phase % period) == 0
-            self.probe_phase[idx] = torch.where(phase, torch.zeros_like(next_phase), next_phase)
-            pos = self.pos_arange[:outer_k].unsqueeze(0)
-            if self.probe_adaptive:
-                # Rejection-heavy horizons need wider probes; long jumps already
-                # measure many positions and only need a narrow horizon probe.
-                width = torch.full_like(num_sampled.to(torch.int32), self.probe_width)
-                width = width + (num_sampled <= 1).to(torch.int32) - (num_sampled >= 4).to(torch.int32)
-                width = width.clamp(1, self.probe_width + 2)
+            if TRITON_MEMORY_AVAILABLE and self.draft_token_confidence_probs.is_cuda:
+                quantum_probe_waveform(
+                    self.draft_token_confidence_probs[:n, :outer_k],
+                    self.probe_phase, idx, num_sampled, outer_k,
+                    self.probe_period, self.probe_width, self.probe_confidence,
+                    adaptive=self.probe_adaptive)
             else:
-                width = torch.full_like(num_sampled.to(torch.int32), self.probe_width)
-            probe_pos = pos >= (outer_k - width).clamp_min(1).unsqueeze(1)
-            boost = phase.unsqueeze(1) & probe_pos
-            cur_conf = self.draft_token_confidence_probs[:n, :outer_k]
-            self.draft_token_confidence_probs[:n, :outer_k] = torch.where(
-                boost, cur_conf.clamp_min(self.probe_confidence), cur_conf)
+                next_phase = self.probe_phase[idx] + 1
+                period = torch.full_like(next_phase, self.probe_period)
+                if self.probe_adaptive:
+                    # Long accepted jumps invalidate more retrospective memory, so the
+                    # waveform shortens; rejections leave fresh measurements and wait longer.
+                    period = (period - num_sampled.to(torch.int32)).clamp_min(1)
+                phase = (next_phase % period) == 0
+                self.probe_phase[idx] = torch.where(phase, torch.zeros_like(next_phase), next_phase)
+                pos = self.pos_arange[:outer_k].unsqueeze(0)
+                if self.probe_adaptive:
+                    # Rejection-heavy horizons need wider probes; long jumps already
+                    # measure many positions and only need a narrow horizon probe.
+                    width = torch.full_like(num_sampled.to(torch.int32), self.probe_width)
+                    width = width + (num_sampled <= 1).to(torch.int32) - (num_sampled >= 4).to(torch.int32)
+                    width = width.clamp(1, self.probe_width + 2)
+                else:
+                    width = torch.full_like(num_sampled.to(torch.int32), self.probe_width)
+                probe_pos = pos >= (outer_k - width).clamp_min(1).unsqueeze(1)
+                boost = phase.unsqueeze(1) & probe_pos
+                cur_conf = self.draft_token_confidence_probs[:n, :outer_k]
+                self.draft_token_confidence_probs[:n, :outer_k] = torch.where(
+                    boost, cur_conf.clamp_min(self.probe_confidence), cur_conf)
         if not fused_memory_applied or field_active:
             self.prev_drafts[idx, :outer_k] = drafts[:, :outer_k]
             self.prev_len[idx] = self.req_states.total_len.gpu[idx].long()

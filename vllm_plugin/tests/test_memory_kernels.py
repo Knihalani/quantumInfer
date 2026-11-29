@@ -194,3 +194,19 @@ def test_capture_measurement_argmax_only_mode():
     capture_measurement_top2(logits, idx, pos, meas, None, None, K, block=64)
     flat = idx * (K + 1) + pos
     assert torch.equal(meas.view(-1)[flat], logits.argmax(dim=-1))
+
+
+def test_probe_waveform_kernel_fires_and_resets():
+    from quantum_infer_vllm.memory_kernels import quantum_probe_waveform
+    conf = torch.full((1, 8), 0.2)
+    phase = torch.zeros(1, dtype=torch.int32)
+    idx = torch.zeros(1, dtype=torch.int64)
+    ns = torch.zeros(1, dtype=torch.int32)
+    quantum_probe_waveform(conf, phase, idx, ns, 8, 3, 2, 0.95, adaptive=False)
+    assert int(phase[0]) == 1
+    assert torch.all(conf == 0.2)
+    quantum_probe_waveform(conf, phase, idx, ns, 8, 3, 2, 0.95, adaptive=False)
+    quantum_probe_waveform(conf, phase, idx, ns, 8, 3, 2, 0.95, adaptive=False)
+    assert int(phase[0]) == 0
+    assert torch.all(conf[:, :6] == 0.2)
+    assert torch.all(conf[:, 6:] == 0.95)
