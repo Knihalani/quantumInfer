@@ -260,6 +260,15 @@ class QuantumSpeculator(MTPSpeculator):
                     self._bypass_locked.update(int(x) for x in input_batch.idx_mapping_np[:n])
                     drafts = pre_sd[:, :outer_k].clone()
                     chain_conf = conf.clone()
+                    if (self.measurement_field is not None and drafts.is_cuda
+                            and not is_profile):
+                        self.measurement_field.ingest(self.measurements, idx, outer_k)
+                        for _ in range(max(1, self.field_rounds)):
+                            self.measurement_field.query(
+                                self.req_states.all_token_ids.gpu,
+                                self.req_states.total_len.gpu,
+                                drafts[:, :outer_k], chain_conf[:, :outer_k],
+                                idx, outer_k)
                     if self.use_jacobi:
                         pos = self.pos_arange.unsqueeze(0)
                         accepted = (num_sampled.long() - 1).clamp_min(0)
@@ -763,6 +772,15 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                         self._bypass_locked.update(int(x) for x in input_batch.idx_mapping_np[:n])
                         drafts = sd[:n, :outer_k].clone()
                         chain_conf = conf.clone()
+                        if (self.measurement_field is not None and drafts.is_cuda
+                                and not is_profile):
+                            self.measurement_field.ingest(self.measurements, idx, outer_k)
+                            for _ in range(max(1, self.field_rounds)):
+                                self.measurement_field.query(
+                                    self.req_states.all_token_ids.gpu,
+                                    self.req_states.total_len.gpu,
+                                    drafts[:, :outer_k], chain_conf[:, :outer_k],
+                                    idx, outer_k)
                         if self.use_jacobi:
                             cur = self.req_states.total_len.gpu[idx].long()
                             shift = (cur - self.prev_len[idx]).clamp(0, K - 1)
