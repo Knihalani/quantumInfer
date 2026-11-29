@@ -278,3 +278,36 @@ def test_capture_top2_boundary_vocab_and_ties():
     assert int(meas[0, 1]) in (4, 7)
     assert int(alt[0, 1]) in (4, 7)
     assert abs(float(marg[0, 1])) < 1e-6
+
+
+def test_memory_horizon_density_modulates_probe_waveform():
+    from quantum_infer_vllm.memory_kernels import quantum_memory_tail_fused, quantum_probe_waveform
+    K, outer = 12, 10
+    drafts = torch.full((1, K), 20, dtype=torch.int64)
+    conf = torch.full((1, K), 0.2)
+    prev = torch.full((1, K), 20, dtype=torch.int64)
+    meas = torch.full((1, K + 1), -1, dtype=torch.int64)
+    meas[0, 3] = 50
+    meas[0, 4] = 51
+    margins = torch.zeros(1, K + 1)
+    total = torch.tensor([1], dtype=torch.int64)
+    plen = torch.zeros(1, dtype=torch.int64)
+    idx = torch.zeros(1, dtype=torch.int64)
+    stats = torch.ones(K, 2)
+    mask = torch.zeros(1, K, dtype=torch.bool)
+    horizon = torch.zeros(1, dtype=torch.int32)
+    quantum_memory_tail_fused(drafts[:, :outer], conf[:, :outer], prev, meas, margins,
+                              total, plen, idx, stats, mask, outer_k=outer,
+                              tail_start=2, jacobi_prior=.55, prior_alpha=8,
+                              use_measurements=True, horizon=horizon)
+    assert int(horizon[0]) >= 1
+
+    probe_conf = torch.full((1, K), 0.2)
+    phase = torch.zeros(1, dtype=torch.int32)
+    ns = torch.zeros(1, dtype=torch.int32)
+    dense = torch.full((1,), 4, dtype=torch.int32)
+    quantum_probe_waveform(probe_conf, phase, idx, ns, 8, 4, 2, 0.95,
+                          adaptive=False, horizon=dense)
+    # Dense horizon extends the effective period, so the first step does not fire.
+    assert int(phase[0]) == 1
+    assert torch.all(probe_conf == 0.2)

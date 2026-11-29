@@ -24,6 +24,7 @@ try:
         idx_mapping_ptr,  # [B] int32/int64
         jstats_ptr,  # [K,2] fp32
         jacobi_mask_ptr,  # [R,K] bool/uint8
+        horizon_ptr,  # [R] int32 optional measurement-horizon output
         drafts_stride,
         conf_stride,
         prev_stride,
@@ -42,6 +43,7 @@ try:
         USE_COHERENCE: tl.constexpr,
         USE_AMPLITUDE: tl.constexpr,
         CLEAR_MEAS: tl.constexpr,
+        WRITE_HORIZON: tl.constexpr,
         K_PO2: tl.constexpr,
     ):
         b = tl.program_id(0).to(tl.int64)
@@ -110,6 +112,9 @@ try:
             jac = tl.where(resonate, alt, jac)
         live = coherent & (use_meas | (valid_draft & ~use_meas))
         ok = live & (jac >= 0)
+        if WRITE_HORIZON:
+            horizon = tl.sum((use_meas & coherent & active).to(tl.int32), axis=0)
+            tl.store(horizon_ptr + req, horizon)
 
         hit = tl.load(jstats_ptr + pos * 2, mask=active, other=0.0)
         obs = tl.load(jstats_ptr + pos * 2 + 1, mask=active, other=0.0)
@@ -179,6 +184,7 @@ try:
         branch_margin: float = 1.5,
         clear_measurements: bool = True,
         measurement_alt: torch.Tensor | None = None,
+        horizon: torch.Tensor | None = None,
     ) -> None:
         """Fused GPU implementation of the quantum memory tail/update hot path."""
         n = drafts.shape[0]
@@ -187,6 +193,9 @@ try:
             return
         if measurement_alt is None:
             measurement_alt = measurements
+        write_horizon = horizon is not None
+        if horizon is None:
+            horizon = prev_len
         _quantum_memory_tail_kernel[(n,)](
             drafts,
             conf,
@@ -199,6 +208,7 @@ try:
             idx_mapping,
             jacobi_stats,
             jacobi_mask,
+            horizon,
             drafts.stride(0),
             conf.stride(0),
             prev_drafts.stride(0),
@@ -217,6 +227,7 @@ try:
             USE_COHERENCE=use_coherence,
             USE_AMPLITUDE=use_amplitude,
             CLEAR_MEAS=clear_measurements,
+            WRITE_HORIZON=write_horizon,
             K_PO2=triton.next_power_of_2(max(K, 1)),
             num_warps=1,
         )
@@ -323,9 +334,9 @@ try:
 
     @triton.jit
     def _quantum_probe_waveform_kernel(
-        conf_ptr, phase_ptr, idx_mapping_ptr, num_sampled_ptr,
+        conf_ptr, phase_ptr, idx_mapping_ptr, num_sampled_ptr, horizon_ptr,
         conf_stride, outer_k, probe_period, probe_width, probe_confidence,
-        ADAPTIVE: tl.constexpr, K_PO2: tl.constexpr,
+        ADAPTIVE: tl.constexpr, USE_HORIZON: tl.constexpr, K_PO2: tl.constexpr,
     ):
         b = tl.program_id(0).to(tl.int64)
         req = tl.load(idx_mapping_ptr + b).to(tl.int64)
@@ -336,6 +347,13 @@ try:
         if ADAPTIVE:
             period = tl.maximum(period - ns, 1)
             width = width + (ns <= 1).to(tl.int32) - (ns >= 4).to(tl.int32)
+            width = tl.minimum(tl.maximum(width, 1), probe_width + 2)
+        if USE_HORIZON:
+            horizon = tl.load(horizon_ptr + req).to(tl.int32)
+            # A dense measurement horizon already supplies deep candidates; sparse
+            # horizons need earlier, wider probes to refill the fixed-point field.
+            period = period + tl.minimum(horizon, 4)
+            width = width - (horizon >= 4).to(tl.int32) + (horizon == 0).to(tl.int32)
             width = tl.minimum(tl.maximum(width, 1), probe_width + 2)
         fire = (next_phase % period) == 0
         tl.store(phase_ptr + req, tl.where(fire, 0, next_phase))
@@ -357,15 +375,19 @@ try:
         probe_width: int,
         probe_confidence: float,
         adaptive: bool = True,
+        horizon: torch.Tensor | None = None,
     ) -> None:
         n = conf.shape[0]
         if n == 0 or probe_period <= 0:
             return
         K = conf.shape[1]
+        use_horizon = horizon is not None
+        if horizon is None:
+            horizon = phase
         _quantum_probe_waveform_kernel[(n,)](
-            conf, phase, idx_mapping, num_sampled,
+            conf, phase, idx_mapping, num_sampled, horizon,
             conf.stride(0), int(outer_k), int(probe_period), int(probe_width),
-            float(probe_confidence), ADAPTIVE=adaptive,
+            float(probe_confidence), ADAPTIVE=adaptive, USE_HORIZON=use_horizon,
             K_PO2=triton.next_power_of_2(max(K, 1)), num_warps=1)
 
     @triton.jit

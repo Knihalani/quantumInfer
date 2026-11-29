@@ -170,6 +170,7 @@ class QuantumSpeculator(MTPSpeculator):
         self.prev_len = torch.zeros(self.max_num_reqs, dtype=torch.int64, device=device)
         self.pos_arange = torch.arange(K, device=device)
         self.probe_phase = torch.zeros(self.max_num_reqs, dtype=torch.int32, device=device)
+        self.memory_horizon = torch.zeros(self.max_num_reqs, dtype=torch.int32, device=device)
         # Empirical-Bayes prior by exact suffix-match length bucket.
         self.match_prior = torch.tensor([0.20, 0.30, 0.45, 0.55, 0.65, 0.72, 0.82, 0.90, 0.95],
                                         device=device, dtype=torch.float32)
@@ -201,6 +202,7 @@ class QuantumSpeculator(MTPSpeculator):
         self.prev_drafts[req_index].fill_(-1)
         self.prev_len[req_index] = 0
         self.probe_phase[req_index] = 0
+        self.memory_horizon[req_index] = 0
         if self.memory_bypass:
             self._bypass_gate_gpu[req_index].zero_()
             self._bypass_locked.discard(int(req_index))
@@ -339,7 +341,7 @@ class QuantumSpeculator(MTPSpeculator):
                             use_branch=self.use_branch_memory,
                             use_coherence=self.use_memory_coherence,
                             branch_margin=self.branch_margin,
-                            measurement_alt=self.measurement_alt)
+                            measurement_alt=self.measurement_alt, horizon=self.memory_horizon)
                         fused_bypass_memory = True
                     if self.use_jacobi and not fused_bypass_memory:
                         # A zero-draft step can still use the retrospective fixed-point
@@ -377,7 +379,7 @@ class QuantumSpeculator(MTPSpeculator):
                             self.draft_token_confidence_probs[:n, :outer_k],
                             self.probe_phase, idx, num_sampled, outer_k,
                             self.probe_period, self.probe_width, self.probe_confidence,
-                            adaptive=self.probe_adaptive)
+                            adaptive=self.probe_adaptive, horizon=self.memory_horizon)
                     if not fused_bypass_memory:
                         self.prev_drafts[idx, :outer_k] = drafts
                     if not fused_bypass_memory:
@@ -529,7 +531,7 @@ class QuantumSpeculator(MTPSpeculator):
                 use_measurements=self.use_measurements, use_amplitude=self.use_amplitude,
                 use_branch=self.use_branch_memory,
                 use_coherence=self.use_memory_coherence, branch_margin=self.branch_margin,
-                measurement_alt=self.measurement_alt)
+                measurement_alt=self.measurement_alt, horizon=self.memory_horizon)
             fused_memory_applied = True
         if self.use_jacobi and mtp_k < outer_k and not fused_memory_applied:
             cur = self.req_states.total_len.gpu[idx].long()
@@ -594,7 +596,7 @@ class QuantumSpeculator(MTPSpeculator):
                     self.draft_token_confidence_probs[:n, :outer_k],
                     self.probe_phase, idx, num_sampled, outer_k,
                     self.probe_period, self.probe_width, self.probe_confidence,
-                    adaptive=self.probe_adaptive)
+                    adaptive=self.probe_adaptive, horizon=self.memory_horizon)
             else:
                 next_phase = self.probe_phase[idx] + 1
                 period = torch.full_like(next_phase, self.probe_period)
@@ -686,6 +688,7 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         self.prev_len = torch.zeros(self.max_num_reqs, dtype=torch.int64, device=device)
         self.pos_arange = torch.arange(K, device=device)
         self.probe_phase = torch.zeros(self.max_num_reqs, dtype=torch.int32, device=device)
+        self.memory_horizon = torch.zeros(self.max_num_reqs, dtype=torch.int32, device=device)
         self.match_prior = torch.tensor([0.20, 0.30, 0.45, 0.55, 0.65, 0.72, 0.82, 0.90, 0.95],
                                         device=device, dtype=torch.float32)
         self.match_prior_alpha = float(os.environ.get("QUANTUM_MATCH_PRIOR_ALPHA", "8"))
@@ -740,6 +743,7 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         self.prev_drafts[req_index].fill_(-1)
         self.prev_len[req_index] = 0
         self.probe_phase[req_index] = 0
+        self.memory_horizon[req_index] = 0
         if self.memory_bypass:
             self._bypass_gate_gpu[req_index].zero_()
             self._bypass_locked.discard(int(req_index))
@@ -899,7 +903,7 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                                 use_branch=self.use_branch_memory,
                                 use_coherence=self.use_memory_coherence,
                                 branch_margin=self.branch_margin,
-                                measurement_alt=self.measurement_alt)
+                                measurement_alt=self.measurement_alt, horizon=self.memory_horizon)
                             fused_bypass_memory = True
                         if self.use_jacobi and not fused_bypass_memory:
                             cur = self.req_states.total_len.gpu[idx].long()
@@ -940,7 +944,7 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                                 self.draft_token_confidence_probs[:n, :outer_k],
                                 self.probe_phase, idx, num_sampled, outer_k,
                                 self.probe_period, self.probe_width, self.probe_confidence,
-                                adaptive=self.probe_adaptive)
+                                adaptive=self.probe_adaptive, horizon=self.memory_horizon)
                         if not fused_bypass_memory:
                             self.prev_drafts[idx, :outer_k] = drafts
                             self.prev_len[idx] = self.req_states.total_len.gpu[idx].long()
@@ -996,7 +1000,7 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                 use_measurements=self.use_measurements, use_amplitude=False,
                 use_branch=self.use_branch_memory,
                 use_coherence=self.use_memory_coherence, branch_margin=self.branch_margin,
-                measurement_alt=self.measurement_alt)
+                measurement_alt=self.measurement_alt, horizon=self.memory_horizon)
             fused_memory_applied = True
         if self.use_jacobi and dlen < outer_k and not fused_memory_applied:
             cur = self.req_states.total_len.gpu[idx].long()
@@ -1042,7 +1046,7 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                     self.draft_token_confidence_probs[:n, :outer_k],
                     self.probe_phase, idx, num_sampled, outer_k,
                     self.probe_period, self.probe_width, self.probe_confidence,
-                    adaptive=self.probe_adaptive)
+                    adaptive=self.probe_adaptive, horizon=self.memory_horizon)
             else:
                 next_phase = self.probe_phase[idx] + 1
                 period = torch.full_like(next_phase, self.probe_period)
