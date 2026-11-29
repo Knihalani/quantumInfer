@@ -559,3 +559,57 @@ def test_causal_cascade_reverts_invalidated_downstream_memory():
     # Once position 0 collapses from 20 to 30, the deeper measurement captured
     # after 20 is causally invalid and must be reverted.
     assert int(cascaded[0, 1]) == 10
+
+
+def test_multiway_ring_preserves_parallel_causal_universes():
+    from quantum_infer_vllm.memory_kernels import quantum_memory_tail_fused
+    R, K, W, WAYS = 1, 4, 8, 2
+    token_ids = torch.zeros((R, 16), dtype=torch.int64)
+    token_ids[0, :5] = torch.tensor([1, 2, 3, 4, 5])
+    meas = torch.full((R, K + 1), -1, dtype=torch.int64)
+    marg = torch.zeros(R, K + 1)
+    ring_meas = torch.full((R, W), -1, dtype=torch.int64)
+    ring_marg = torch.zeros(R, W)
+    ring_alt = torch.full((R, W), -1, dtype=torch.int64)
+    ring_pos = torch.full((R, W), -1, dtype=torch.int64)
+    ring_ctx = torch.full((R, W), -1, dtype=torch.int64)
+
+    def ctx(a, b):
+        return (a + 1) * 1000003 + (b + 1)
+
+    # Absolute input position 5 uses ring slot 1; width 8 with two ways gives a
+    # base index of 2. The two context universes land in different ways.
+    c20 = ctx(5, 20)
+    c21 = ctx(5, 21)
+    assert c20 % WAYS != c21 % WAYS
+    base = (5 % (W // WAYS)) * WAYS
+    for context, token in ((c20, 30), (c21, 40)):
+        way = context % WAYS
+        ring_meas[0, base + way] = token
+        ring_pos[0, base + way] = 5
+        ring_ctx[0, base + way] = context
+
+    def run(draft0):
+        drafts = torch.full((1, K), 10, dtype=torch.int64)
+        drafts[0, 0] = draft0
+        conf = torch.full((1, K), 0.1)
+        prev_drafts = torch.full((R, K), -1, dtype=torch.int64)
+        total_len = torch.tensor([5], dtype=torch.int64)
+        prev_len = torch.tensor([5], dtype=torch.int64)
+        idx = torch.zeros(1, dtype=torch.int64)
+        stats = torch.zeros(K, 2)
+        stats[:, 0] = 8
+        stats[:, 1] = 10
+        mask = torch.zeros((R, K), dtype=torch.bool)
+        quantum_memory_tail_fused(
+            drafts, conf, prev_drafts, meas, marg, total_len, prev_len,
+            idx, stats, mask, outer_k=K, tail_start=1, jacobi_prior=0.5,
+            prior_alpha=2.0, use_measurements=True, cascade_rounds=0,
+            ring_measurements=ring_meas, ring_margins=ring_marg,
+            ring_alt=ring_alt, ring_pos=ring_pos, ring_ctx=ring_ctx,
+            token_ids=token_ids, ring_ways=WAYS)
+        return int(drafts[0, 1])
+
+    assert run(20) == 30
+    assert run(21) == 40
+    assert run(22) == 10

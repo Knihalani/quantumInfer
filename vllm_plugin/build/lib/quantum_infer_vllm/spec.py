@@ -36,6 +36,7 @@ _RING_POS = None
 _RING_CTX = None
 _TOKEN_IDS = None
 _RING_WIDTH = 1
+_RING_WAYS = 1
 _MEASUREMENT_MARGINS = None
 _MEASUREMENT_ALT = None
 
@@ -78,6 +79,7 @@ def _measurement_ring_kwargs(obj):
         "ring_ctx": obj.ring_ctx,
         "token_ids": obj.req_states.all_token_ids.gpu,
         "cascade_rounds": getattr(obj, "cascade_rounds", 1),
+        "ring_ways": getattr(obj, "measurement_ring_mult", 1),
     }
 
 
@@ -113,7 +115,8 @@ def _measurement_capture_patch():
                             ring_pos=_RING_POS,
                             ring_ctx=_RING_CTX,
                             draft_sampled=draft_sampled,
-                            token_ids=_TOKEN_IDS)
+                            token_ids=_TOKEN_IDS,
+                            ring_ways=_RING_WAYS)
                         captured = True
                     except Exception:
                         captured = False
@@ -131,7 +134,8 @@ def _measurement_capture_patch():
                             alt = top2.indices[..., 1]
                             _MEASUREMENT_ALT.view(-1).index_copy_(0, flat, alt)
                     if _RING_MEASUREMENTS is not None and _RING_POS is not None:
-                        ring_index = absolute_pos.long() % _RING_WIDTH
+                        ring_slots = max(1, _RING_WIDTH // max(1, _RING_WAYS))
+                        ring_index = (absolute_pos.long() % ring_slots) * max(1, _RING_WAYS)
                         rflat = expanded_idx_mapping.long() * _RING_WIDTH + ring_index
                         _RING_MEASUREMENTS.view(-1).index_copy_(0, rflat, vals)
                         _RING_POS.view(-1).index_copy_(0, rflat, absolute_pos.long())
@@ -246,7 +250,7 @@ class QuantumSpeculator(MTPSpeculator):
         self.jacobi_ucb = float(os.environ.get("QUANTUM_JACOBI_UCB", "0"))
         if self.use_measurements:
             global _MEASUREMENTS, _MEASUREMENT_MARGINS, _MEASUREMENT_ALT
-            global _RING_MEASUREMENTS, _RING_MARGINS, _RING_ALT, _RING_POS, _RING_CTX, _TOKEN_IDS, _RING_WIDTH
+            global _RING_MEASUREMENTS, _RING_MARGINS, _RING_ALT, _RING_POS, _RING_CTX, _TOKEN_IDS, _RING_WIDTH, _RING_WAYS
             _MEASUREMENTS = self.measurements
             _MEASUREMENT_MARGINS = self.measurement_margins if (self.use_amplitude or self.use_branch_memory or self.use_measurement_field) else None
             _MEASUREMENT_ALT = self.measurement_alt if self.use_branch_memory else None
@@ -258,10 +262,12 @@ class QuantumSpeculator(MTPSpeculator):
                 _RING_CTX = self.ring_ctx
                 _TOKEN_IDS = self.req_states.all_token_ids.gpu
                 _RING_WIDTH = self.ring_width
+                _RING_WAYS = max(1, self.measurement_ring_mult)
             else:
                 _RING_MEASUREMENTS = _RING_MARGINS = _RING_ALT = _RING_POS = _RING_CTX = None
                 _TOKEN_IDS = None
                 _RING_WIDTH = 1
+                _RING_WAYS = 1
             _measurement_capture_patch()
 
     def add_request(self, req_index: int) -> None:
@@ -814,7 +820,7 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         self.jacobi_prior_alpha = float(os.environ.get("QUANTUM_JACOBI_PRIOR_ALPHA", "8"))
         if self.use_measurements:
             global _MEASUREMENTS, _MEASUREMENT_MARGINS, _MEASUREMENT_ALT
-            global _RING_MEASUREMENTS, _RING_MARGINS, _RING_ALT, _RING_POS, _RING_CTX, _TOKEN_IDS, _RING_WIDTH
+            global _RING_MEASUREMENTS, _RING_MARGINS, _RING_ALT, _RING_POS, _RING_CTX, _TOKEN_IDS, _RING_WIDTH, _RING_WAYS
             _MEASUREMENTS = self.measurements
             _MEASUREMENT_MARGINS = self.measurement_margins if (self.use_branch_memory or self.use_measurement_field) else None
             _MEASUREMENT_ALT = self.measurement_alt if self.use_branch_memory else None
@@ -826,10 +832,12 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                 _RING_CTX = self.ring_ctx
                 _TOKEN_IDS = self.req_states.all_token_ids.gpu
                 _RING_WIDTH = self.ring_width
+                _RING_WAYS = max(1, self.measurement_ring_mult)
             else:
                 _RING_MEASUREMENTS = _RING_MARGINS = _RING_ALT = _RING_POS = _RING_CTX = None
                 _TOKEN_IDS = None
                 _RING_WIDTH = 1
+                _RING_WAYS = 1
             _measurement_capture_patch()
 
     def add_request(self, req_index: int) -> None:

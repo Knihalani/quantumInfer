@@ -55,6 +55,7 @@ try:
         USE_AMPLITUDE: tl.constexpr,
         CLEAR_MEAS: tl.constexpr,
         WRITE_HORIZON: tl.constexpr,
+        RING_WAYS: tl.constexpr,
         K_PO2: tl.constexpr,
     ):
         b = tl.program_id(0).to(tl.int64)
@@ -78,17 +79,50 @@ try:
             other=-1,
         )
         meas_index = tl.minimum(src, K)
+        meas = tl.zeros_like(old_draft) - 1
+        sel_alt = tl.zeros_like(old_draft) - 1
+        sel_marg = tl.zeros((K_PO2,), tl.float32)
+        use_meas = valid_meas & False
         if USE_MEAS:
             if USE_RING:
-                # Measurements live in an absolute-position ring, so deep probes can
-                # survive several accepted jumps instead of expiring after one epoch.
-                # The tag prevents positions sharing a ring slot from being confused.
+                # Associative absolute-position ring: each slot holds multiple
+                # causal universes. Deep probes can therefore preserve several
+                # counterfactual measurements until the committed chain chooses one.
                 target_abs = cur + pos - 1
-                ring_index = target_abs % ring_width
-                rbase = req * ring_width + ring_index
-                meas = tl.load(ring_measurements_ptr + rbase, mask=active, other=-1)
-                rtag = tl.load(ring_pos_ptr + rbase, mask=active, other=-1)
-                use_meas = active & (rtag == target_abs) & (meas >= 0)
+                ring_slots = ring_width // RING_WAYS
+                ring_base = (target_abs % ring_slots) * RING_WAYS
+                current_ctx = tl.zeros((K_PO2,), tl.int64)
+                if USE_RING_CTX:
+                    x1 = cur + pos - 2
+                    x2 = cur + pos - 1
+                    d1 = x1 - cur
+                    d2 = x2 - cur
+                    c1_commit = tl.load(token_ids_ptr + req * token_ids_stride + x1,
+                                        mask=active & (x1 >= 0) & (x1 < cur), other=-1)
+                    c1_draft = tl.load(drafts_ptr + b * drafts_stride + d1,
+                                       mask=active & (d1 >= 0) & (d1 < outer_k), other=-1)
+                    c1 = tl.where(x1 < cur, c1_commit, c1_draft).to(tl.int64)
+                    c2_commit = tl.load(token_ids_ptr + req * token_ids_stride + x2,
+                                        mask=active & (x2 >= 0) & (x2 < cur), other=-1)
+                    c2_draft = tl.load(drafts_ptr + b * drafts_stride + d2,
+                                       mask=active & (d2 >= 0) & (d2 < outer_k), other=-1)
+                    c2 = tl.where(x2 < cur, c2_commit, c2_draft).to(tl.int64)
+                    current_ctx = (c1 + 1) * 1000003 + (c2 + 1)
+                for way in tl.static_range(0, RING_WAYS):
+                    rindex = ring_base + way
+                    rbase = req * ring_width + rindex
+                    cm = tl.load(ring_measurements_ptr + rbase, mask=active, other=-1)
+                    cp = tl.load(ring_pos_ptr + rbase, mask=active, other=-1)
+                    ca = tl.load(ring_alt_ptr + rbase, mask=active, other=-1)
+                    cg = tl.load(ring_margins_ptr + rbase, mask=active, other=0.0)
+                    cc = tl.load(ring_ctx_ptr + rbase, mask=active, other=-1)
+                    match = active & (cp == target_abs) & (cm >= 0)
+                    if USE_RING_CTX:
+                        match = match & (cc == current_ctx)
+                    meas = tl.where(match, cm, meas)
+                    sel_alt = tl.where(match, ca, sel_alt)
+                    sel_marg = tl.where(match, cg, sel_marg)
+                use_meas = active & (meas >= 0)
             else:
                 meas = tl.load(
                     measurements_ptr + req * meas_stride + meas_index,
@@ -96,32 +130,8 @@ try:
                     other=-1,
                 )
                 use_meas = valid_meas & (meas >= 0)
-        else:
-            meas = tl.zeros_like(old_draft) - 1
-            use_meas = valid_meas & (meas >= 0)
         dptr = drafts_ptr + b * drafts_stride + pos
         old_tok = tl.load(dptr, mask=active, other=-1)
-        if USE_RING and USE_RING_CTX:
-            x1 = cur + pos - 2
-            x2 = cur + pos - 1
-            d1 = x1 - cur
-            d2 = x2 - cur
-            c1_commit = tl.load(token_ids_ptr + req * token_ids_stride + x1,
-                                mask=active & (x1 >= 0) & (x1 < cur), other=-1)
-            c1_draft = tl.load(drafts_ptr + b * drafts_stride + d1,
-                               mask=active & (d1 >= 0) & (d1 < outer_k), other=-1)
-            c1 = tl.where(x1 < cur, c1_commit, c1_draft).to(tl.int64)
-            c2_commit = tl.load(token_ids_ptr + req * token_ids_stride + x2,
-                                mask=active & (x2 >= 0) & (x2 < cur), other=-1)
-            c2_draft = tl.load(drafts_ptr + b * drafts_stride + d2,
-                               mask=active & (d2 >= 0) & (d2 < outer_k), other=-1)
-            c2 = tl.where(x2 < cur, c2_commit, c2_draft).to(tl.int64)
-            current_ctx = (c1 + 1) * 1000003 + (c2 + 1)
-            target_abs = cur + pos - 1
-            ring_index = target_abs % ring_width
-            stored_ctx = tl.load(ring_ctx_ptr + req * ring_width + ring_index,
-                                 mask=active, other=-1)
-            use_meas = use_meas & (stored_ctx == current_ctx)
         jac = tl.where(use_meas, meas, old_draft)
         coherent = active & positive
         if USE_COHERENCE:
@@ -139,11 +149,8 @@ try:
                 coherent = coherent & (~bad)
         if USE_BRANCH:
             if USE_RING:
-                target_abs = cur + pos - 1
-                ring_index = target_abs % ring_width
-                rbase = req * ring_width + ring_index
-                alt = tl.load(ring_alt_ptr + rbase, mask=active, other=-1)
-                bmarg = tl.load(ring_margins_ptr + rbase, mask=active, other=0.0)
+                alt = sel_alt
+                bmarg = sel_marg
             else:
                 alt = tl.load(
                     alt_ptr + req * meas_stride + meas_index,
@@ -183,10 +190,7 @@ try:
             jconf = tl.minimum(jconf, 0.99)
         if USE_AMPLITUDE:
             if USE_RING:
-                target_abs = cur + pos - 1
-                ring_index = target_abs % ring_width
-                rbase = req * ring_width + ring_index
-                marg = tl.load(ring_margins_ptr + rbase, mask=active, other=0.0)
+                marg = sel_marg
             else:
                 marg = tl.load(
                     margins_ptr + req * meas_stride + meas_index,
@@ -211,10 +215,6 @@ try:
             # measurement was captured. Re-check the mutated chain and conservatively
             # revert invalid downstream memory. Reversion-only dynamics cannot
             # oscillate, so a tiny number of rounds reaches a stable causal prefix.
-            target_abs = cur + pos - 1
-            ring_index = target_abs % ring_width
-            stored_ctx = tl.load(ring_ctx_ptr + req * ring_width + ring_index,
-                                 mask=active, other=-1)
             for _cascade in range(0, cascade_rounds):
                 tl.debug_barrier()
                 x1 = cur + pos - 2
@@ -232,7 +232,7 @@ try:
                                    mask=active & (d2 >= 0) & (d2 < outer_k), other=-1)
                 c2 = tl.where(x2 < cur, c2_commit, c2_draft).to(tl.int64)
                 updated_ctx = (c1 + 1) * 1000003 + (c2 + 1)
-                bad = ok & use_meas & (stored_ctx != updated_ctx)
+                bad = ok & use_meas & (current_ctx != updated_ctx)
                 ok = ok & (~bad)
                 tl.store(dptr, tl.where(ok, jac, old_tok), mask=active)
                 tl.store(cptr, tl.where(ok, jconf, old_conf), mask=active)
@@ -295,6 +295,7 @@ try:
         ring_ctx: torch.Tensor | None = None,
         token_ids: torch.Tensor | None = None,
         cascade_rounds: int = 1,
+        ring_ways: int = 1,
     ) -> None:
         """Fused GPU implementation of the quantum memory tail/update hot path."""
         n = drafts.shape[0]
@@ -366,6 +367,7 @@ try:
             USE_AMPLITUDE=use_amplitude,
             CLEAR_MEAS=clear_measurements,
             WRITE_HORIZON=write_horizon,
+            RING_WAYS=ring_ways,
             K_PO2=triton.next_power_of_2(max(K, 1)),
             num_warps=1,
         )
@@ -454,6 +456,7 @@ try:
         WRITE_ALT: tl.constexpr,
         WRITE_RING: tl.constexpr,
         WRITE_RING_CTX: tl.constexpr,
+        RING_WAYS: tl.constexpr,
         NEED_TOP2: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
@@ -507,12 +510,7 @@ try:
         if WRITE_RING:
             margin = best1 - best2
             margin = tl.minimum(tl.maximum(margin, 0.0), 50.0)
-            ring_index = abs_pos % ring_width
-            rflat = req * ring_width + ring_index
-            tl.store(ring_measurements_ptr + rflat, id1)
-            tl.store(ring_margins_ptr + rflat, margin)
-            tl.store(ring_alt_ptr + rflat, id2)
-            tl.store(ring_pos_ptr + rflat, abs_pos)
+            ctx = tl.zeros((), tl.int64)
             if WRITE_RING_CTX:
                 committed_len = abs_pos + 1 - pos
                 x1 = abs_pos - 1
@@ -530,6 +528,15 @@ try:
                                    mask=(x2 >= committed_len) & (row - d2 >= 0), other=-1)
                 c2 = tl.where(x2 < committed_len, c2_commit, c2_draft).to(tl.int64)
                 ctx = (c1 + 1) * 1000003 + (c2 + 1)
+            ring_slots = ring_width // RING_WAYS
+            way = ctx % RING_WAYS
+            ring_index = (abs_pos % ring_slots) * RING_WAYS + way
+            rflat = req * ring_width + ring_index
+            tl.store(ring_measurements_ptr + rflat, id1)
+            tl.store(ring_margins_ptr + rflat, margin)
+            tl.store(ring_alt_ptr + rflat, id2)
+            tl.store(ring_pos_ptr + rflat, abs_pos)
+            if WRITE_RING_CTX:
                 tl.store(ring_ctx_ptr + rflat, ctx)
 
     def capture_measurement_top2(
@@ -543,7 +550,7 @@ try:
         margins: torch.Tensor | None,
         alt: torch.Tensor | None,
         num_steps: int,
-        block: int = 1024,
+        block: int = 8192,
         ring_measurements: torch.Tensor | None = None,
         ring_margins: torch.Tensor | None = None,
         ring_alt: torch.Tensor | None = None,
@@ -551,6 +558,7 @@ try:
         ring_ctx: torch.Tensor | None = None,
         draft_sampled: torch.Tensor | None = None,
         token_ids: torch.Tensor | None = None,
+        ring_ways: int = 1,
     ) -> None:
         rows = logits.shape[0]
         if rows == 0:
@@ -588,7 +596,7 @@ try:
             logits.stride(0), int(num_steps), int(logits.shape[-1]),
             WRITE_MARGINS=margins is not measurements,
             WRITE_RING=write_ring, WRITE_RING_CTX=write_ring_ctx,
-            WRITE_ALT=alt is not measurements,
+            RING_WAYS=int(ring_ways), WRITE_ALT=alt is not measurements,
             NEED_TOP2=(margins is not measurements) or (alt is not measurements),
             BLOCK=block,
             num_warps=4,
