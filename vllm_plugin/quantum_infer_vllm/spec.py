@@ -175,7 +175,7 @@ class QuantumSpeculator(MTPSpeculator):
         if self.use_measurements:
             global _MEASUREMENTS, _MEASUREMENT_MARGINS, _MEASUREMENT_ALT
             _MEASUREMENTS = self.measurements
-            _MEASUREMENT_MARGINS = self.measurement_margins if (self.use_amplitude or self.use_branch_memory) else None
+            _MEASUREMENT_MARGINS = self.measurement_margins if (self.use_amplitude or self.use_branch_memory or self.use_measurement_field) else None
             _MEASUREMENT_ALT = self.measurement_alt if self.use_branch_memory else None
             _measurement_capture_patch()
 
@@ -287,7 +287,7 @@ class QuantumSpeculator(MTPSpeculator):
                     chain_conf = conf.clone()
                     if (self.measurement_field is not None and drafts.is_cuda
                             and not is_profile):
-                        self.measurement_field.ingest(self.measurements, idx, outer_k)
+                        self.measurement_field.ingest(self.measurements, idx, outer_k, self.measurement_margins)
                         for _ in range(max(1, self.field_rounds)):
                             self.measurement_field.query(
                                 self.req_states.all_token_ids.gpu,
@@ -485,7 +485,7 @@ class QuantumSpeculator(MTPSpeculator):
                         and not is_profile)
         if field_active:
             # Ingest last verification epoch before the fused memory path clears it.
-            self.measurement_field.ingest(self.measurements, idx, outer_k)
+            self.measurement_field.ingest(self.measurements, idx, outer_k, self.measurement_margins)
         fused_memory_applied = False
         if (self.use_jacobi and mtp_k < outer_k and self.fused_memory
                 and TRITON_MEMORY_AVAILABLE and drafts.is_cuda):
@@ -689,7 +689,7 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         if self.use_measurements:
             global _MEASUREMENTS, _MEASUREMENT_MARGINS, _MEASUREMENT_ALT
             _MEASUREMENTS = self.measurements
-            _MEASUREMENT_MARGINS = self.measurement_margins if self.use_branch_memory else None
+            _MEASUREMENT_MARGINS = self.measurement_margins if (self.use_branch_memory or self.use_measurement_field) else None
             _MEASUREMENT_ALT = self.measurement_alt if self.use_branch_memory else None
             _measurement_capture_patch()
 
@@ -832,7 +832,7 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                         chain_conf = conf.clone()
                         if (self.measurement_field is not None and drafts.is_cuda
                                 and not is_profile):
-                            self.measurement_field.ingest(self.measurements, idx, outer_k)
+                            self.measurement_field.ingest(self.measurements, idx, outer_k, self.measurement_margins)
                             for _ in range(max(1, self.field_rounds)):
                                 self.measurement_field.query(
                                     self.req_states.all_token_ids.gpu,
@@ -928,7 +928,7 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         field_active = (self.measurement_field is not None and drafts.is_cuda
                         and not is_profile)
         if field_active:
-            self.measurement_field.ingest(self.measurements, idx, outer_k)
+            self.measurement_field.ingest(self.measurements, idx, outer_k, self.measurement_margins)
         fused_memory_applied = False
         if (self.use_jacobi and dlen < outer_k and self.fused_memory
                 and TRITON_MEMORY_AVAILABLE and drafts.is_cuda):

@@ -24,7 +24,7 @@ def test_measurement_field_learns_and_replays_contextual_measurement():
     field.query(token_ids, total, drafts, conf, idx, K)
     assert torch.all(drafts == 77)
     assert torch.all(conf >= 0.6)
-    assert torch.all(conf <= 2.0 / 3.0 + 1e-5)
+    assert torch.all(conf <= 0.68 + 1e-5)
 
 
 def test_measurement_field_ignores_unknown_contexts():

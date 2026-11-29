@@ -23,6 +23,7 @@ try:
         table_token_ptr,  # [BUCKETS] int64
         table_count_ptr,  # [BUCKETS] int32
         table_obs_ptr,  # [BUCKETS] int32
+        table_margin_ptr,  # [BUCKETS] fp32 margin sums
         token_stride,
         drafts_stride,
         conf_stride,
@@ -32,6 +33,7 @@ try:
         min_obs,
         prior,
         prior_alpha,
+        margin_weight,
         NUM_BUCKETS: tl.constexpr,
         HASH_MUL: tl.constexpr,
         K_PO2: tl.constexpr,
@@ -61,7 +63,13 @@ try:
         ttok = tl.load(table_token_ptr + bucket, mask=active, other=-1)
         cnt = tl.load(table_count_ptr + bucket, mask=active, other=0).to(tl.float32)
         obs = tl.load(table_obs_ptr + bucket, mask=active, other=0).to(tl.float32)
-        fconf = (cnt + prior * prior_alpha) / (obs + prior_alpha)
+        msum = tl.load(table_margin_ptr + bucket, mask=active, other=0).to(tl.float32)
+        base = (cnt + prior * prior_alpha) / (obs + prior_alpha)
+        avg_margin = msum / tl.maximum(obs, 1.0)
+        amp = 1.0 / (1.0 + tl.exp(-(avg_margin - 1.5) * 1.5))
+        amp = tl.minimum(tl.maximum(amp, 1e-3), 0.99)
+        fconf = tl.exp((1.0 - margin_weight) * tl.log(tl.maximum(base, 1e-3))
+                       + margin_weight * tl.log(amp))
         old_conf = tl.load(conf_ptr + b * conf_stride + pos, mask=active, other=0.0)
         use = (active & (tkey == keycode) & (ttok >= 0) & (obs >= min_obs)
                & (fconf >= min_conf) & (fconf > old_conf))
@@ -78,10 +86,13 @@ try:
         table_token_ptr,
         table_count_ptr,
         table_obs_ptr,
+        table_margin_ptr,
+        margins_ptr,
         keys_stride,
         meas_stride,
         outer_k,
         NUM_BUCKETS: tl.constexpr,
+        USE_MARGIN: tl.constexpr,
         K_PO2: tl.constexpr,
     ):
         b = tl.program_id(0).to(tl.int64)
@@ -100,8 +111,14 @@ try:
                 old_tok = tl.load(table_token_ptr + bucket)
                 old_cnt = tl.load(table_count_ptr + bucket)
                 old_obs = tl.load(table_obs_ptr + bucket)
+                old_marg = tl.load(table_margin_ptr + bucket)
+                if USE_MARGIN:
+                    mval = tl.load(margins_ptr + req * meas_stride + j, mask=valid, other=0.0)
+                else:
+                    mval = tl.full((), 2.0, tl.float32)
                 match = (old_key == keycode) & valid
                 new_obs = tl.where(match, old_obs + 1, tl.where(valid, 1, old_obs))
+                new_marg = tl.where(match, old_marg + mval, tl.where(valid, mval, old_marg))
                 same = match & (old_tok == meas)
                 dec = match & ~same
                 new_cnt = tl.where(same, old_cnt + 1, tl.where(dec, old_cnt - 1, tl.where(valid, 1, old_cnt)))
@@ -110,13 +127,15 @@ try:
                 tl.store(table_token_ptr + bucket, tl.where(replace, meas, old_tok))
                 tl.store(table_count_ptr + bucket, tl.where(replace, 1, new_cnt))
                 tl.store(table_obs_ptr + bucket, tl.where(replace, 1, new_obs))
+                tl.store(table_margin_ptr + bucket, tl.where(replace, mval, new_marg))
 
     class ContextMeasurementField:
         """GPU-resident direct-mapped contextual measurement field."""
 
         def __init__(self, max_num_reqs: int, K: int, device: torch.device,
                      num_buckets: int = 4096, min_conf: float = 0.55, min_obs: float = 1.0,
-                     prior: float = 0.5, prior_alpha: float = 4.0):
+                     prior: float = 0.5, prior_alpha: float = 4.0,
+                     margin_weight: float = 0.35):
             if num_buckets & (num_buckets - 1):
                 raise ValueError("num_buckets must be a power of two")
             self.max_num_reqs = max_num_reqs
@@ -126,11 +145,13 @@ try:
             self.min_obs = min_obs
             self.prior = prior
             self.prior_alpha = prior_alpha
+            self.margin_weight = margin_weight
             self.keys = torch.zeros((max_num_reqs, K), dtype=torch.int64, device=device)
             self.table_key = torch.zeros((num_buckets,), dtype=torch.int64, device=device)
             self.table_token = torch.full((num_buckets,), -1, dtype=torch.int64, device=device)
             self.table_count = torch.zeros((num_buckets,), dtype=torch.int32, device=device)
             self.table_obs = torch.zeros((num_buckets,), dtype=torch.int32, device=device)
+            self.table_margin = torch.zeros((num_buckets,), dtype=torch.float32, device=device)
 
         def query(self, token_ids, total_len, drafts, conf, idx_mapping, outer_k):
             n = drafts.shape[0]
@@ -138,22 +159,24 @@ try:
                 return
             _field_query_kernel[(n,)](
                 token_ids, total_len, drafts, conf, idx_mapping,
-                self.keys, self.table_key, self.table_token, self.table_count, self.table_obs,
+                self.keys, self.table_key, self.table_token, self.table_count, self.table_obs, self.table_margin,
                 token_ids.stride(0), drafts.stride(0), conf.stride(0), self.keys.stride(0),
                 outer_k, float(self.min_conf), float(self.min_obs),
-                float(self.prior), float(self.prior_alpha),
+                float(self.prior), float(self.prior_alpha), float(self.margin_weight),
                 NUM_BUCKETS=self.num_buckets, HASH_MUL=1099511628211,
                 K_PO2=triton.next_power_of_2(max(self.K, 1)), num_warps=1)
 
-        def ingest(self, measurements, idx_mapping, outer_k):
+        def ingest(self, measurements, idx_mapping, outer_k, margins=None):
             n = idx_mapping.shape[0]
             if n == 0:
                 return
             _field_ingest_kernel[(n,)](
                 self.keys, measurements, idx_mapping,
-                self.table_key, self.table_token, self.table_count, self.table_obs,
+                self.table_key, self.table_token, self.table_count, self.table_obs, self.table_margin,
+                measurements if margins is None else margins,
                 self.keys.stride(0), measurements.stride(0), outer_k,
                 NUM_BUCKETS=self.num_buckets,
+                USE_MARGIN=margins is not None,
                 K_PO2=triton.next_power_of_2(max(self.K, 1)), num_warps=1)
 
         def reset(self):
@@ -162,6 +185,7 @@ try:
             self.table_token.fill_(-1)
             self.table_count.zero_()
             self.table_obs.zero_()
+            self.table_margin.zero_()
 
     TRITON_FIELD_AVAILABLE = True
 except Exception:  # pragma: no cover
