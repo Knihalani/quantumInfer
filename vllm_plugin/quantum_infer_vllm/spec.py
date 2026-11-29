@@ -14,12 +14,16 @@ from vllm.v1.worker.gpu.spec_decode.suffix.speculator import SuffixSpeculator
 
 try:
     from .memory_kernels import TRITON_MEMORY_AVAILABLE, quantum_memory_tail_fused, quantum_suffix_tail_fused
+    from .measurement_field import TRITON_FIELD_AVAILABLE, ContextMeasurementField
 except Exception:
     try:
         from memory_kernels import TRITON_MEMORY_AVAILABLE, quantum_memory_tail_fused, quantum_suffix_tail_fused
+        from measurement_field import TRITON_FIELD_AVAILABLE, ContextMeasurementField
     except Exception:
         TRITON_MEMORY_AVAILABLE = False
         quantum_memory_tail_fused = None
+        TRITON_FIELD_AVAILABLE = False
+        ContextMeasurementField = None
 
 
 _MEASUREMENTS = None
@@ -86,6 +90,9 @@ class QuantumSpeculator(MTPSpeculator):
         self.bypass_min_survival = opt("bypass_min_survival", "QUANTUM_BYPASS_MIN_SURVIVAL", 0.25, float)
         self.memory_stream_enabled = opt("memory_stream", "QUANTUM_MEMORY_STREAM", 1, int) != 0
         self.fused_memory = opt("fused_memory", "QUANTUM_FUSED_MEMORY", 1, int) != 0
+        self.use_measurement_field = opt("measurement_field", "QUANTUM_MEAS_FIELD", 0, int) != 0
+        self.field_min_conf = opt("field_min_conf", "QUANTUM_FIELD_MIN_CONF", 0.55, float)
+        self.field_rounds = opt("field_rounds", "QUANTUM_FIELD_ROUNDS", 2, int)
         if self.memory_bypass:
             # Double-buffered pinned CPU gates let the host use last step's eligibility
             # without synchronizing on the current step's GPU confidence computation.
@@ -120,6 +127,10 @@ class QuantumSpeculator(MTPSpeculator):
         self.corpus_prior_scale = float(os.environ.get("QUANTUM_CORPUS_PRIOR_SCALE", "1"))
         self.measurements = torch.full((self.max_num_reqs, K + 1), -1, dtype=torch.int64, device=device)
         self.measurement_margins = torch.zeros((self.max_num_reqs, K + 1), dtype=torch.float32, device=device)
+        self.measurement_field = None
+        if self.use_measurement_field and TRITON_FIELD_AVAILABLE and device.type == "cuda":
+            self.measurement_field = ContextMeasurementField(
+                self.max_num_reqs, K, device, min_conf=self.field_min_conf)
         self.jacobi_mask = torch.zeros((self.max_num_reqs, K), dtype=torch.bool, device=device)
         self.jacobi_stats = torch.zeros((K, 2), dtype=torch.float32, device=device)
         self.jacobi_prior = float(os.environ.get("QUANTUM_JACOBI_PRIOR", "0.55"))
@@ -138,6 +149,8 @@ class QuantumSpeculator(MTPSpeculator):
         if self.memory_bypass:
             self._bypass_gate_gpu[req_index].zero_()
             self._bypass_locked.discard(int(req_index))
+        if self.measurement_field is not None:
+            self.measurement_field.keys[req_index].zero_()
         if self.suffix is not None:
             self.suffix.add_request(req_index)
 
@@ -150,6 +163,8 @@ class QuantumSpeculator(MTPSpeculator):
         super().reset_state()
         self.prev_drafts.fill_(-1)
         self.prev_len.zero_()
+        if self.measurement_field is not None:
+            self.measurement_field.reset()
         if self.suffix is not None:
             self.suffix.reset_state()
 
@@ -379,6 +394,11 @@ class QuantumSpeculator(MTPSpeculator):
                     drafts[:, mtp_k:outer_k] = sd[:n, mtp_k:outer_k]
                     self.draft_token_confidence_probs[:n, mtp_k:outer_k] = (
                         self.suffix.draft_token_confidence_probs[:n, mtp_k:outer_k])
+        field_active = (self.measurement_field is not None and drafts.is_cuda
+                        and not is_profile)
+        if field_active:
+            # Ingest last verification epoch before the fused memory path clears it.
+            self.measurement_field.ingest(self.measurements, idx, outer_k)
         fused_memory_applied = False
         if (self.use_jacobi and mtp_k < outer_k and self.fused_memory
                 and TRITON_MEMORY_AVAILABLE and drafts.is_cuda):
@@ -432,7 +452,15 @@ class QuantumSpeculator(MTPSpeculator):
                 ok, jconf_grid,
                 self.draft_token_confidence_probs[:n, tail])
             self.jacobi_mask[idx, tail] = self.jacobi_mask[idx, tail] | ok
-        if not fused_memory_applied:
+        if field_active:
+            # Iterate because field substitutions change deeper context keys. The
+            # terminal pass stores keys for the closest available fixed point.
+            for _ in range(max(1, self.field_rounds)):
+                self.measurement_field.query(
+                    self.req_states.all_token_ids.gpu, self.req_states.total_len.gpu,
+                    drafts[:, :outer_k], self.draft_token_confidence_probs[:n, :outer_k],
+                    idx, outer_k)
+        if not fused_memory_applied or field_active:
             self.prev_drafts[idx, :outer_k] = drafts[:, :outer_k]
             self.prev_len[idx] = self.req_states.total_len.gpu[idx].long()
         if self.use_measurements and not fused_memory_applied:
@@ -501,6 +529,9 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         self.match_prior_scale = float(os.environ.get("QUANTUM_MATCH_PRIOR_SCALE", "1"))
         self.memory_stream_enabled = opt("memory_stream", "QUANTUM_MEMORY_STREAM", 1, int) != 0
         self.fused_memory = opt("fused_memory", "QUANTUM_FUSED_MEMORY", 1, int) != 0
+        self.use_measurement_field = opt("measurement_field", "QUANTUM_MEAS_FIELD", 0, int) != 0
+        self.field_min_conf = opt("field_min_conf", "QUANTUM_FIELD_MIN_CONF", 0.55, float)
+        self.field_rounds = opt("field_rounds", "QUANTUM_FIELD_ROUNDS", 2, int)
         self.memory_stream = None
         self.memory_event = None
         if self.suffix is not None and device.type == "cuda" and self.memory_stream_enabled:
@@ -518,6 +549,10 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
             self._bypass_locked = set()
         self.measurements = torch.full((self.max_num_reqs, K + 1), -1, dtype=torch.int64, device=device)
         self.measurement_margins = torch.zeros((self.max_num_reqs, K + 1), dtype=torch.float32, device=device)
+        self.measurement_field = None
+        if self.use_measurement_field and TRITON_FIELD_AVAILABLE and device.type == "cuda":
+            self.measurement_field = ContextMeasurementField(
+                self.max_num_reqs, K, device, min_conf=self.field_min_conf)
         self.jacobi_mask = torch.zeros((self.max_num_reqs, K), dtype=torch.bool, device=device)
         self.jacobi_stats = torch.zeros((K, 2), dtype=torch.float32, device=device)
         self.jacobi_prior = float(os.environ.get("QUANTUM_JACOBI_PRIOR", "0.55"))
@@ -535,6 +570,8 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         if self.memory_bypass:
             self._bypass_gate_gpu[req_index].zero_()
             self._bypass_locked.discard(int(req_index))
+        if self.measurement_field is not None:
+            self.measurement_field.keys[req_index].zero_()
         if self.suffix is not None:
             self.suffix.add_request(req_index)
 
@@ -547,6 +584,8 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         super().reset_state()
         self.prev_drafts.fill_(-1)
         self.prev_len.zero_()
+        if self.measurement_field is not None:
+            self.measurement_field.reset()
         if self.suffix is not None:
             self.suffix.reset_state()
 
@@ -716,6 +755,10 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                         self.suffix.draft_token_confidence_probs[:n, dlen:outer_k])
         if drafts is None:
             raise RuntimeError("quantumd memory bypass requires adaptive verification confidences")
+        field_active = (self.measurement_field is not None and drafts.is_cuda
+                        and not is_profile)
+        if field_active:
+            self.measurement_field.ingest(self.measurements, idx, outer_k)
         fused_memory_applied = False
         if (self.use_jacobi and dlen < outer_k and self.fused_memory
                 and TRITON_MEMORY_AVAILABLE and drafts.is_cuda):
@@ -751,7 +794,13 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
             self.draft_token_confidence_probs[:n, tail] = torch.where(
                 ok, jgrid, self.draft_token_confidence_probs[:n, tail])
             self.jacobi_mask[idx, tail] = self.jacobi_mask[idx, tail] | ok
-        if not fused_memory_applied:
+        if field_active:
+            for _ in range(max(1, self.field_rounds)):
+                self.measurement_field.query(
+                    self.req_states.all_token_ids.gpu, self.req_states.total_len.gpu,
+                    drafts[:, :outer_k], self.draft_token_confidence_probs[:n, :outer_k],
+                    idx, outer_k)
+        if not fused_memory_applied or field_active:
             self.prev_drafts[idx, :outer_k] = drafts[:, :outer_k]
             self.prev_len[idx] = self.req_states.total_len.gpu[idx].long()
         if self.use_measurements and not fused_memory_applied:
