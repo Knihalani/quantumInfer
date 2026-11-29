@@ -13,6 +13,7 @@ from vllm.v1.worker.gpu.spec_decode.suffix.speculator import SuffixSpeculator
 
 
 _MEASUREMENTS = None
+_MEASUREMENT_MARGINS = None
 _ORIGINAL_REJECTION_SAMPLE = None
 
 
@@ -34,6 +35,10 @@ def _measurement_capture_patch():
                 flat = (expanded_idx_mapping.long() * (num_steps + 1)
                         + expanded_local_pos.long())
                 _MEASUREMENTS.view(-1).index_copy_(0, flat, vals)
+                if _MEASUREMENT_MARGINS is not None:
+                    top2 = torch.topk(target_logits, 2, dim=-1).values
+                    margins = (top2[..., 0] - top2[..., 1]).clamp(0.0, 50.0)
+                    _MEASUREMENT_MARGINS.view(-1).index_copy_(0, flat, margins)
             except Exception:
                 pass
         return _ORIGINAL_REJECTION_SAMPLE(target_logits, *args, **kwargs)
@@ -62,8 +67,11 @@ class QuantumSpeculator(MTPSpeculator):
         self.suffix_max_batch = opt("suffix_max_batch", "QUANTUM_SUFFIX_MAX_BATCH", 32, int)
         self.mix_mode = str(spec_opts.get("mix", os.environ.get("QUANTUM_MIX", "tail")))
         self.mix_margin = opt("mix_margin", "QUANTUM_MIX_MARGIN", 0.10, float)
+        self.stitch_min_overlap = opt("stitch_min_overlap", "QUANTUM_STITCH_MIN_OVERLAP", 2, int)
         self.use_jacobi = opt("jacobi", "QUANTUM_JACOBI", 1, int) != 0
         self.use_measurements = opt("measurements", "QUANTUM_MEAS", 1, int) != 0
+        self.use_amplitude = opt("amplitude", "QUANTUM_AMPLITUDE", 0, int) != 0
+        self.amplitude_weight = opt("amplitude_weight", "QUANTUM_AMPLITUDE_WEIGHT", 0.5, float)
         self.suffix = SuffixSpeculator(vllm_config, device, req_states) if self.use_suffix else None
         K = self.num_speculative_steps
         self.prev_drafts = torch.full((self.max_num_reqs, K), -1, dtype=torch.int64, device=device)
@@ -73,14 +81,19 @@ class QuantumSpeculator(MTPSpeculator):
         self.match_prior = torch.tensor([0.20, 0.30, 0.45, 0.55, 0.65, 0.72, 0.82, 0.90, 0.95],
                                         device=device, dtype=torch.float32)
         self.match_prior_alpha = float(os.environ.get("QUANTUM_MATCH_PRIOR_ALPHA", "8"))
+        self.suffix_ucb = float(os.environ.get("QUANTUM_SUFFIX_UCB", "0"))
+        self.corpus_prior_scale = float(os.environ.get("QUANTUM_CORPUS_PRIOR_SCALE", "1"))
         self.measurements = torch.full((self.max_num_reqs, K + 1), -1, dtype=torch.int64, device=device)
+        self.measurement_margins = torch.zeros((self.max_num_reqs, K + 1), dtype=torch.float32, device=device)
         self.jacobi_mask = torch.zeros((self.max_num_reqs, K), dtype=torch.bool, device=device)
         self.jacobi_stats = torch.zeros((K, 2), dtype=torch.float32, device=device)
         self.jacobi_prior = float(os.environ.get("QUANTUM_JACOBI_PRIOR", "0.55"))
         self.jacobi_prior_alpha = float(os.environ.get("QUANTUM_JACOBI_PRIOR_ALPHA", "8"))
+        self.jacobi_ucb = float(os.environ.get("QUANTUM_JACOBI_UCB", "0"))
         if self.use_measurements:
-            global _MEASUREMENTS
+            global _MEASUREMENTS, _MEASUREMENT_MARGINS
             _MEASUREMENTS = self.measurements
+            _MEASUREMENT_MARGINS = self.measurement_margins if self.use_amplitude else None
             _measurement_capture_patch()
 
     def add_request(self, req_index: int) -> None:
@@ -145,8 +158,13 @@ class QuantumSpeculator(MTPSpeculator):
                 acc = stats[:, :, 0]
                 obs = stats[:, :, 1]
                 prior = self.match_prior[(bucket % 9).clamp(max=8)].unsqueeze(1)
+                if self.corpus_prior_scale != 1.0:
+                    is_corpus = (bucket // 9 == 1).float().unsqueeze(1)
+                    prior = prior * (1.0 + is_corpus * (self.corpus_prior_scale - 1.0))
                 alpha = self.match_prior_alpha
                 conf = (acc + prior * alpha) / (obs + alpha)
+                if self.suffix_ucb:
+                    conf = (conf + self.suffix_ucb / torch.sqrt(obs + 1.0)).clamp(max=0.99)
                 valid = self.suffix.num_valid[idx].unsqueeze(1) > self.pos_arange[:outer_k].unsqueeze(0)
                 self.suffix.draft_token_confidence_probs[idx, :outer_k] = torch.where(
                     valid, conf, torch.zeros_like(conf))
@@ -171,8 +189,7 @@ class QuantumSpeculator(MTPSpeculator):
                 # suffix tail is exactly the prefix that suffix continuation followed.
                 matches = (sd[:n, :outer_k] == drafts[:, :outer_k]).long()
                 overlap = torch.cumprod(matches, dim=1).sum(dim=1)
-                min_overlap = int(os.environ.get("QUANTUM_STITCH_MIN_OVERLAP", "2"))
-                can_stitch = (overlap >= min_overlap)[:, None]
+                can_stitch = (overlap >= self.stitch_min_overlap)[:, None]
                 tail_pos = self.pos_arange[:outer_k].unsqueeze(0) >= overlap.unsqueeze(1)
                 use_suffix_tail = can_stitch & tail_pos
                 drafts[:, :outer_k] = torch.where(
@@ -212,8 +229,18 @@ class QuantumSpeculator(MTPSpeculator):
             jstats = self.jacobi_stats[tail, :]
             jconf = ((jstats[:, 0] + self.jacobi_prior * self.jacobi_prior_alpha)
                      / (jstats[:, 1] + self.jacobi_prior_alpha))
+            if self.jacobi_ucb:
+                jconf = (jconf + self.jacobi_ucb / torch.sqrt(jstats[:, 1] + 1.0)).clamp(max=0.99)
+            jconf_grid = jconf.unsqueeze(0).expand_as(self.draft_token_confidence_probs[idx, tail])
+            if self.use_amplitude and self.use_measurements:
+                old_margins = self.measurement_margins[idx]
+                marg = torch.gather(old_margins, 1, src.clamp(max=K))[:, tail]
+                amp = torch.sigmoid((marg - 1.5) * 1.5).clamp(1e-3, 0.99)
+                w = self.amplitude_weight
+                jconf_grid = torch.exp((1.0 - w) * torch.log(jconf_grid.clamp_min(1e-3))
+                                       + w * torch.log(amp))
             self.draft_token_confidence_probs[idx, tail] = torch.where(
-                ok, jconf.unsqueeze(0).expand_as(self.draft_token_confidence_probs[idx, tail]),
+                ok, jconf_grid,
                 self.draft_token_confidence_probs[idx, tail])
             self.jacobi_mask[idx, tail] = self.jacobi_mask[idx, tail] | ok
         self.prev_drafts[idx, :outer_k] = drafts[:, :outer_k]
@@ -222,6 +249,8 @@ class QuantumSpeculator(MTPSpeculator):
             # Measurements belong to one verification epoch. Positions trimmed by
             # adaptive verification must not reappear later as stale fixed-point guesses.
             self.measurements.fill_(-1)
+            if self.use_amplitude:
+                self.measurement_margins.zero_()
         return drafts
 
 

@@ -53,7 +53,7 @@ vllm serve zai-org/GLM-5.3 \
   --speculative-config '{"method":"quantum","num_speculative_tokens":12,"enable_adaptive_verification":true,"speculator_options":{"mtp_len":2,"jacobi":1,"suffix":1,"mix":"tail"}}'
 ```
 
-Useful proposer knobs, accepted either as `speculator_options` keys or environment variables: `mtp_len`/`QUANTUM_MTP_LEN` (default 5), `jacobi`/`QUANTUM_JACOBI`, `suffix`/`QUANTUM_SUFFIX`, `measurements`/`QUANTUM_MEAS`, and `mix`/`QUANTUM_MIX` (`tail`, `confidence`, or `stitch`).
+Useful proposer knobs, accepted either as `speculator_options` keys or environment variables: `mtp_len`/`QUANTUM_MTP_LEN` (default 5), `jacobi`/`QUANTUM_JACOBI`, `suffix`/`QUANTUM_SUFFIX`, `measurements`/`QUANTUM_MEAS`, `amplitude`/`QUANTUM_AMPLITUDE` (logit-margin-aware Jacobi confidence), and `mix`/`QUANTUM_MIX` (`tail`, `confidence`, or `stitch`).
 
 ## Run on Modal
 
