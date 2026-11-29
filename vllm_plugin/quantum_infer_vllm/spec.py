@@ -72,6 +72,8 @@ class QuantumSpeculator(MTPSpeculator):
         self.use_measurements = opt("measurements", "QUANTUM_MEAS", 1, int) != 0
         self.use_amplitude = opt("amplitude", "QUANTUM_AMPLITUDE", 0, int) != 0
         self.amplitude_weight = opt("amplitude_weight", "QUANTUM_AMPLITUDE_WEIGHT", 0.5, float)
+        self.memory_bypass = opt("memory_bypass", "QUANTUM_MEMORY_BYPASS", 0, int) != 0
+        self.bypass_min_survival = opt("bypass_min_survival", "QUANTUM_BYPASS_MIN_SURVIVAL", 0.25, float)
         self.suffix = SuffixSpeculator(vllm_config, device, req_states) if self.use_suffix else None
         K = self.num_speculative_steps
         self.prev_drafts = torch.full((self.max_num_reqs, K), -1, dtype=torch.int64, device=device)
@@ -122,6 +124,55 @@ class QuantumSpeculator(MTPSpeculator):
                 is_profile=False, num_speculative_tokens=None):
         outer_k = self.num_speculative_steps if num_speculative_tokens is None else num_speculative_tokens
         mtp_k = min(self.mtp_len, outer_k)
+        n = input_batch.num_reqs
+        idx = input_batch.idx_mapping
+        K = self.num_speculative_steps
+        pre_sd = None
+        if (self.memory_bypass and self.suffix is not None and not dummy_run
+                and not is_profile and n <= self.suffix_max_batch):
+            pre_sd = self.suffix.propose(
+                input_batch, attn_metadata, slot_mappings, last_hidden_states, aux_hidden_states,
+                num_sampled, num_rejected, last_sampled, next_prefill_tokens, temperature, seeds,
+                dp_sync_state=dp_sync_state, dummy_run=dummy_run,
+                skip_attn_for_dummy_run=skip_attn_for_dummy_run, mm_inputs=mm_inputs,
+                is_profile=is_profile, num_speculative_tokens=outer_k)
+            if self.suffix.enable_adaptive_verification:
+                bucket = self.suffix.last_bucket[idx].long().clamp_min(0)
+                stats = self.suffix.accept_stats[bucket, :outer_k].float()
+                acc = stats[:, :, 0]
+                obs = stats[:, :, 1]
+                prior = self.match_prior[(bucket % 9).clamp(max=8)].unsqueeze(1)
+                alpha = self.match_prior_alpha
+                conf = (acc + prior * alpha) / (obs + alpha)
+                valid = self.suffix.num_valid[idx].unsqueeze(1) > self.pos_arange[:outer_k].unsqueeze(0)
+                conf = torch.where(valid, conf, torch.zeros_like(conf))
+                self.suffix.draft_token_confidence_probs[idx, :outer_k] = conf
+                survival = conf.clamp_min(1e-3).log().sum(dim=1).exp()
+                full = self.suffix.num_valid[idx] >= outer_k
+                eligible = full & (survival >= self.bypass_min_survival)
+                # Batch rows share one draft-model launch, so bypassing is all-or-nothing.
+                # The host branch is intentionally experimental and only used when the
+                # zero-draft memory mode is explicitly enabled.
+                if bool(eligible.all().item()):
+                    drafts = pre_sd[:, :outer_k].clone()
+                    self.draft_token_confidence_probs[idx, :outer_k] = conf
+                    if self.use_jacobi:
+                        pos = self.pos_arange.unsqueeze(0)
+                        accepted = (num_sampled.long() - 1).clamp_min(0)
+                        verified = accepted + num_rejected.long()
+                        observed = ((pos <= accepted.unsqueeze(1)) & (pos < verified.unsqueeze(1))
+                                    & self.jacobi_mask[idx])
+                        hit = observed & (pos < accepted.unsqueeze(1))
+                        self.jacobi_stats[:, 0] += hit.sum(dim=0).float()
+                        self.jacobi_stats[:, 1] += observed.sum(dim=0).float()
+                        self.jacobi_mask[idx, :] = False
+                    self.prev_drafts[idx, :outer_k] = drafts
+                    self.prev_len[idx] = self.req_states.total_len.gpu[idx].long()
+                    if self.use_measurements:
+                        self.measurements.fill_(-1)
+                        if self.use_amplitude:
+                            self.measurement_margins.zero_()
+                    return drafts
         drafts = super().propose(
             input_batch, attn_metadata, slot_mappings, last_hidden_states, aux_hidden_states,
             num_sampled, num_rejected, last_sampled, next_prefill_tokens, temperature, seeds,
@@ -130,9 +181,6 @@ class QuantumSpeculator(MTPSpeculator):
             is_profile=is_profile, num_speculative_tokens=mtp_k)
         if dummy_run:
             return drafts
-        n = input_batch.num_reqs
-        idx = input_batch.idx_mapping
-        K = self.num_speculative_steps
         if self.use_jacobi and not dummy_run:
             pos = self.pos_arange.unsqueeze(0)
             accepted = (num_sampled.long() - 1).clamp_min(0)
@@ -146,7 +194,7 @@ class QuantumSpeculator(MTPSpeculator):
         if mtp_k < outer_k:
             drafts[:, mtp_k:outer_k] = -1
         if self.suffix is not None and n <= self.suffix_max_batch:
-            sd = self.suffix.propose(
+            sd = pre_sd if pre_sd is not None else self.suffix.propose(
                 input_batch, attn_metadata, slot_mappings, last_hidden_states, aux_hidden_states,
                 num_sampled, num_rejected, last_sampled, next_prefill_tokens, temperature, seeds,
                 dp_sync_state=dp_sync_state, dummy_run=dummy_run,
