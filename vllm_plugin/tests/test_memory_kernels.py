@@ -128,3 +128,38 @@ def test_fused_suffix_tail_matches_torch_reference():
     assert torch.equal(drafts[:, 2:outer], sd[:, 2:outer])
     assert torch.equal(conf[:, 2:outer], sc[:, 2:outer])
     assert torch.allclose(gate, exp_gate, atol=2e-5)
+
+
+def test_low_margin_runner_up_resonance_replaces_counterfactual_measurement():
+    K, outer = 12, 10
+    drafts = torch.full((1, K), 60, dtype=torch.int64)
+    conf = torch.full((1, K), 0.2)
+    prev = torch.full((1, K), -1, dtype=torch.int64)
+    meas = torch.full((1, K + 1), -1, dtype=torch.int64)
+    alt = torch.full((1, K + 1), -1, dtype=torch.int64)
+    margins = torch.full((1, K + 1), 10.0)
+    meas[0, 3] = 50
+    alt[0, 3] = 60
+    margins[0, 3] = 0.5
+    total = torch.tensor([1], dtype=torch.int64)
+    plen = torch.zeros(1, dtype=torch.int64)
+    idx = torch.zeros(1, dtype=torch.int64)
+    stats = torch.ones(K, 2)
+    mask = torch.zeros(1, K, dtype=torch.bool)
+
+    no_branch = drafts.clone()
+    no_conf = conf.clone()
+    quantum_memory_tail_fused(no_branch[:, :outer], no_conf[:, :outer], prev.clone(), meas.clone(),
+                              margins.clone(), total, plen.clone(), idx, stats, mask.clone(),
+                              outer_k=outer, tail_start=2, jacobi_prior=.55, prior_alpha=8,
+                              use_measurements=True, use_branch=False)
+
+    branch = drafts.clone()
+    branch_conf = conf.clone()
+    quantum_memory_tail_fused(branch[:, :outer], branch_conf[:, :outer], prev.clone(), meas.clone(),
+                              margins.clone(), total, plen.clone(), idx, stats, mask.clone(),
+                              outer_k=outer, tail_start=2, jacobi_prior=.55, prior_alpha=8,
+                              use_measurements=True, use_branch=True,
+                              measurement_alt=alt.clone())
+    assert int(no_branch[0, 2]) == 50
+    assert int(branch[0, 2]) == 60

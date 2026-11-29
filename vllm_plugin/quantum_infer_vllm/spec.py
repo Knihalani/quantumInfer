@@ -29,6 +29,17 @@ except Exception:
 _MEASUREMENTS = None
 _MEASUREMENT_MARGINS = None
 _MEASUREMENT_ALT = None
+
+
+def _runnerup_resonance(jac_tail, drafts_tail, measurement_alt, measurement_margins,
+                        idx, src, use_meas, tail, branch_margin):
+    """Use independent-proposal agreement to resolve low-margin measurement ties."""
+    K = measurement_alt.shape[1] - 1
+    alt = torch.gather(measurement_alt[idx], 1, src.clamp(max=K))[:, tail]
+    marg = torch.gather(measurement_margins[idx], 1, src.clamp(max=K))[:, tail]
+    resonate = (use_meas[:, tail] & (alt >= 0) & (marg < branch_margin)
+                & (alt == drafts_tail))
+    return torch.where(resonate, alt, jac_tail)
 _ORIGINAL_REJECTION_SAMPLE = None
 
 
@@ -99,6 +110,7 @@ class QuantumSpeculator(MTPSpeculator):
         self.field_min_conf = opt("field_min_conf", "QUANTUM_FIELD_MIN_CONF", 0.55, float)
         self.field_rounds = opt("field_rounds", "QUANTUM_FIELD_ROUNDS", 2, int)
         self.use_branch_memory = opt("branch_memory", "QUANTUM_BRANCH_MEMORY", 0, int) != 0
+        self.branch_margin = opt("branch_margin", "QUANTUM_BRANCH_MARGIN", 1.5, float)
         self.probe_period = opt("probe_period", "QUANTUM_PROBE_PERIOD", 0, int)
         self.probe_width = opt("probe_width", "QUANTUM_PROBE_WIDTH", 2, int)
         self.probe_confidence = opt("probe_confidence", "QUANTUM_PROBE_CONFIDENCE", 0.95, float)
@@ -150,7 +162,7 @@ class QuantumSpeculator(MTPSpeculator):
         if self.use_measurements:
             global _MEASUREMENTS, _MEASUREMENT_MARGINS, _MEASUREMENT_ALT
             _MEASUREMENTS = self.measurements
-            _MEASUREMENT_MARGINS = self.measurement_margins if self.use_amplitude else None
+            _MEASUREMENT_MARGINS = self.measurement_margins if (self.use_amplitude or self.use_branch_memory) else None
             _MEASUREMENT_ALT = self.measurement_alt if self.use_branch_memory else None
             _measurement_capture_patch()
 
@@ -293,7 +305,10 @@ class QuantumSpeculator(MTPSpeculator):
                             jacobi_ucb=self.jacobi_ucb,
                             amplitude_weight=self.amplitude_weight,
                             use_measurements=self.use_measurements,
-                            use_amplitude=self.use_amplitude)
+                            use_amplitude=self.use_amplitude,
+                            use_branch=self.use_branch_memory,
+                            branch_margin=self.branch_margin,
+                            measurement_alt=self.measurement_alt)
                         fused_bypass_memory = True
                     if self.use_jacobi and not fused_bypass_memory:
                         # A zero-draft step can still use the retrospective fixed-point
@@ -467,7 +482,9 @@ class QuantumSpeculator(MTPSpeculator):
                 outer_k=outer_k, tail_start=max(mtp_k, 1),
                 jacobi_prior=self.jacobi_prior, prior_alpha=self.jacobi_prior_alpha,
                 jacobi_ucb=self.jacobi_ucb, amplitude_weight=self.amplitude_weight,
-                use_measurements=self.use_measurements, use_amplitude=self.use_amplitude)
+                use_measurements=self.use_measurements, use_amplitude=self.use_amplitude,
+                use_branch=self.use_branch_memory, branch_margin=self.branch_margin,
+                measurement_alt=self.measurement_alt)
             fused_memory_applied = True
         if self.use_jacobi and mtp_k < outer_k and not fused_memory_applied:
             cur = self.req_states.total_len.gpu[idx].long()
@@ -490,8 +507,13 @@ class QuantumSpeculator(MTPSpeculator):
             # Fixed-point history is most useful beyond the learned MTP prefix. It only
             # overwrites suffix slots where it actually has a live retrospective guess.
             tail = slice(max(mtp_k, 1), outer_k)
-            ok = live[:, tail] & (jac[:, tail] >= 0)
-            drafts[:, tail] = torch.where(ok, jac[:, tail], drafts[:, tail])
+            jact = jac[:, tail]
+            if self.use_branch_memory and self.use_measurements:
+                jact = _runnerup_resonance(
+                    jact, drafts[:, tail], self.measurement_alt, self.measurement_margins,
+                    idx, src, use_meas, tail, self.branch_margin)
+            ok = live[:, tail] & (jact >= 0)
+            drafts[:, tail] = torch.where(ok, jact, drafts[:, tail])
             jstats = self.jacobi_stats[tail, :]
             jconf = ((jstats[:, 0] + self.jacobi_prior * self.jacobi_prior_alpha)
                      / (jstats[:, 1] + self.jacobi_prior_alpha))
@@ -583,6 +605,8 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         self.stitch_min_overlap = opt("stitch_min_overlap", "QUANTUM_STITCH_MIN_OVERLAP", 2, int)
         self.use_jacobi = opt("jacobi", "QUANTUM_JACOBI", 1, int) != 0
         self.use_measurements = opt("measurements", "QUANTUM_MEAS", 1, int) != 0
+        self.use_amplitude = False
+        self.amplitude_weight = 0.5
         self.suffix = SuffixSpeculator(vllm_config, device, req_states) if self.use_suffix else None
         K = self.num_speculative_steps
         self.prev_drafts = torch.full((self.max_num_reqs, K), -1, dtype=torch.int64, device=device)
@@ -599,6 +623,7 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         self.field_min_conf = opt("field_min_conf", "QUANTUM_FIELD_MIN_CONF", 0.55, float)
         self.field_rounds = opt("field_rounds", "QUANTUM_FIELD_ROUNDS", 2, int)
         self.use_branch_memory = opt("branch_memory", "QUANTUM_BRANCH_MEMORY", 0, int) != 0
+        self.branch_margin = opt("branch_margin", "QUANTUM_BRANCH_MARGIN", 1.5, float)
         self.probe_period = opt("probe_period", "QUANTUM_PROBE_PERIOD", 0, int)
         self.probe_width = opt("probe_width", "QUANTUM_PROBE_WIDTH", 2, int)
         self.probe_confidence = opt("probe_confidence", "QUANTUM_PROBE_CONFIDENCE", 0.95, float)
@@ -631,7 +656,7 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         if self.use_measurements:
             global _MEASUREMENTS, _MEASUREMENT_MARGINS, _MEASUREMENT_ALT
             _MEASUREMENTS = self.measurements
-            _MEASUREMENT_MARGINS = None
+            _MEASUREMENT_MARGINS = self.measurement_margins if self.use_branch_memory else None
             _MEASUREMENT_ALT = self.measurement_alt if self.use_branch_memory else None
             _measurement_capture_patch()
 
@@ -795,7 +820,10 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                                 jacobi_ucb=self.jacobi_ucb,
                                 amplitude_weight=self.amplitude_weight,
                                 use_measurements=self.use_measurements,
-                                use_amplitude=self.use_amplitude)
+                                use_amplitude=self.use_amplitude,
+                                use_branch=self.use_branch_memory,
+                                branch_margin=self.branch_margin,
+                                measurement_alt=self.measurement_alt)
                             fused_bypass_memory = True
                         if self.use_jacobi and not fused_bypass_memory:
                             cur = self.req_states.total_len.gpu[idx].long()
@@ -868,7 +896,9 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                 self.jacobi_stats, self.jacobi_mask,
                 outer_k=outer_k, tail_start=max(dlen, 1),
                 jacobi_prior=self.jacobi_prior, prior_alpha=self.jacobi_prior_alpha,
-                use_measurements=self.use_measurements, use_amplitude=False)
+                use_measurements=self.use_measurements, use_amplitude=False,
+                use_branch=self.use_branch_memory, branch_margin=self.branch_margin,
+                measurement_alt=self.measurement_alt)
             fused_memory_applied = True
         if self.use_jacobi and dlen < outer_k and not fused_memory_applied:
             cur = self.req_states.total_len.gpu[idx].long()
@@ -884,8 +914,13 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                 jac = torch.where(use_meas, jac_meas, jac)
                 live = use_meas | (valid_draft & ~use_meas)
             tail = slice(max(dlen, 1), outer_k)
-            ok = live[:, tail] & (jac[:, tail] >= 0)
-            drafts[:, tail] = torch.where(ok, jac[:, tail], drafts[:, tail])
+            jact = jac[:, tail]
+            if self.use_branch_memory and self.use_measurements:
+                jact = _runnerup_resonance(
+                    jact, drafts[:, tail], self.measurement_alt, self.measurement_margins,
+                    idx, src, use_meas, tail, self.branch_margin)
+            ok = live[:, tail] & (jact >= 0)
+            drafts[:, tail] = torch.where(ok, jact, drafts[:, tail])
             js = self.jacobi_stats[tail, :]
             jc = ((js[:, 0] + self.jacobi_prior * self.jacobi_prior_alpha)
                   / (js[:, 1] + self.jacobi_prior_alpha))

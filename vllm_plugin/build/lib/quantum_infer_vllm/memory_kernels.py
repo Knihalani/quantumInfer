@@ -17,6 +17,7 @@ try:
         conf_ptr,  # [B,K] fp32, batch rows; mutated
         prev_drafts_ptr,  # [R,K] int64, persistent rows; read then updated
         measurements_ptr,  # [R,K+1] int64
+        alt_ptr,  # [R,K+1] int64 runner-up measurements
         margins_ptr,  # [R,K+1] fp32
         total_len_ptr,  # [R] int32/int64
         prev_len_ptr,  # [R] int64, persistent rows; updated
@@ -35,7 +36,9 @@ try:
         prior_alpha,
         jacobi_ucb,
         amplitude_weight,
+        branch_margin,
         USE_MEAS: tl.constexpr,
+        USE_BRANCH: tl.constexpr,
         USE_AMPLITUDE: tl.constexpr,
         CLEAR_MEAS: tl.constexpr,
         K_PO2: tl.constexpr,
@@ -71,7 +74,25 @@ try:
         else:
             meas = tl.zeros_like(old_draft) - 1
             use_meas = valid_meas & (meas >= 0)
+        dptr = drafts_ptr + b * drafts_stride + pos
+        old_tok = tl.load(dptr, mask=active, other=-1)
         jac = tl.where(use_meas, meas, old_draft)
+        if USE_BRANCH:
+            alt = tl.load(
+                alt_ptr + req * meas_stride + meas_index,
+                mask=valid_meas,
+                other=-1,
+            )
+            bmarg = tl.load(
+                margins_ptr + req * meas_stride + meas_index,
+                mask=valid_meas,
+                other=0.0,
+            )
+            # Near-tie counterfactual measurements are unstable under small context
+            # changes. If an independent suffix/draft proposal agrees with the
+            # runner-up, use that resonance to collapse the low-margin branch.
+            resonate = use_meas & (alt >= 0) & (bmarg < branch_margin) & (alt == old_tok)
+            jac = tl.where(resonate, alt, jac)
         live = use_meas | (valid_draft & ~use_meas)
         ok = live & (jac >= 0)
 
@@ -93,9 +114,7 @@ try:
             jconf = tl.exp((1.0 - amplitude_weight) * tl.log(jc_safe)
                            + amplitude_weight * tl.log(amp))
 
-        dptr = drafts_ptr + b * drafts_stride + pos
         cptr = conf_ptr + b * conf_stride + pos
-        old_tok = tl.load(dptr, mask=active, other=-1)
         old_conf = tl.load(cptr, mask=active, other=0.0)
         tl.store(dptr, tl.where(ok, jac, old_tok), mask=active)
         tl.store(cptr, tl.where(ok, jconf, old_conf), mask=active)
@@ -137,18 +156,24 @@ try:
         amplitude_weight: float = 0.5,
         use_measurements: bool = True,
         use_amplitude: bool = False,
+        use_branch: bool = False,
+        branch_margin: float = 1.5,
         clear_measurements: bool = True,
+        measurement_alt: torch.Tensor | None = None,
     ) -> None:
         """Fused GPU implementation of the quantum memory tail/update hot path."""
         n = drafts.shape[0]
         K = prev_drafts.shape[1]
         if n == 0 or tail_start >= outer_k:
             return
+        if measurement_alt is None:
+            measurement_alt = measurements
         _quantum_memory_tail_kernel[(n,)](
             drafts,
             conf,
             prev_drafts,
             measurements,
+            measurement_alt,
             margins,
             total_len,
             prev_len,
@@ -167,7 +192,9 @@ try:
             float(prior_alpha),
             float(jacobi_ucb),
             float(amplitude_weight),
+            float(branch_margin),
             USE_MEAS=use_measurements,
+            USE_BRANCH=use_branch,
             USE_AMPLITUDE=use_amplitude,
             CLEAR_MEAS=clear_measurements,
             K_PO2=triton.next_power_of_2(max(K, 1)),
