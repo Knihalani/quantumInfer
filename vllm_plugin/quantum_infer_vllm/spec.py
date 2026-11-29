@@ -13,10 +13,10 @@ from vllm.v1.worker.gpu.spec_decode.speculator_config import register_speculativ
 from vllm.v1.worker.gpu.spec_decode.suffix.speculator import SuffixSpeculator
 
 try:
-    from .memory_kernels import TRITON_MEMORY_AVAILABLE, quantum_memory_tail_fused
+    from .memory_kernels import TRITON_MEMORY_AVAILABLE, quantum_memory_tail_fused, quantum_suffix_tail_fused
 except Exception:
     try:
-        from memory_kernels import TRITON_MEMORY_AVAILABLE, quantum_memory_tail_fused
+        from memory_kernels import TRITON_MEMORY_AVAILABLE, quantum_memory_tail_fused, quantum_suffix_tail_fused
     except Exception:
         TRITON_MEMORY_AVAILABLE = False
         quantum_memory_tail_fused = None
@@ -187,7 +187,22 @@ class QuantumSpeculator(MTPSpeculator):
                 dp_sync_state=dp_sync_state, dummy_run=dummy_run,
                 skip_attn_for_dummy_run=skip_attn_for_dummy_run, mm_inputs=mm_inputs,
                 is_profile=is_profile, num_speculative_tokens=outer_k)
-            if self.suffix.enable_adaptive_verification:
+            suffix_tail_fused = False
+            if (self.mix_mode == "tail" and self.suffix.enable_adaptive_verification
+                    and self.fused_memory and TRITON_MEMORY_AVAILABLE and drafts.is_cuda
+                    and not self.memory_bypass):
+                quantum_suffix_tail_fused(
+                    drafts[:, :outer_k], self.draft_token_confidence_probs[:n, :outer_k],
+                    sd[:n, :outer_k], self.suffix.draft_token_confidence_probs[:n, :outer_k],
+                    self.suffix.num_valid[:n], self.suffix.last_bucket,
+                    self.suffix.accept_stats, self.match_prior, idx, None,
+                    outer_k=outer_k, tail_start=mtp_k,
+                    match_prior_alpha=self.match_prior_alpha,
+                    match_prior_scale=self.match_prior_scale,
+                    corpus_prior_scale=self.corpus_prior_scale,
+                    suffix_ucb=self.suffix_ucb)
+                suffix_tail_fused = True
+            if self.suffix.enable_adaptive_verification and not suffix_tail_fused:
                 bucket = self.suffix.last_bucket[idx].long().clamp_min(0)
                 stats = self.suffix.accept_stats[bucket, :outer_k].float()
                 acc = stats[:, :, 0]
@@ -360,9 +375,10 @@ class QuantumSpeculator(MTPSpeculator):
                     use_suffix_tail, sc, cur)
             else:
                 # MTP owns the high-confidence prefix; suffix memory extends the chain.
-                drafts[:, mtp_k:outer_k] = sd[:n, mtp_k:outer_k]
-                self.draft_token_confidence_probs[:n, mtp_k:outer_k] = (
-                    self.suffix.draft_token_confidence_probs[:n, mtp_k:outer_k])
+                if not suffix_tail_fused:
+                    drafts[:, mtp_k:outer_k] = sd[:n, mtp_k:outer_k]
+                    self.draft_token_confidence_probs[:n, mtp_k:outer_k] = (
+                        self.suffix.draft_token_confidence_probs[:n, mtp_k:outer_k])
         fused_memory_applied = False
         if (self.use_jacobi and mtp_k < outer_k and self.fused_memory
                 and TRITON_MEMORY_AVAILABLE and drafts.is_cuda):
@@ -606,7 +622,22 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                 dp_sync_state=dp_sync_state, dummy_run=dummy_run,
                 skip_attn_for_dummy_run=skip_attn_for_dummy_run, mm_inputs=mm_inputs,
                 is_profile=is_profile, num_speculative_tokens=outer_k)
-            if self.suffix.enable_adaptive_verification:
+            suffix_tail_fused = False
+            if (self.mix_mode == "tail" and self.suffix.enable_adaptive_verification
+                    and self.fused_memory and TRITON_MEMORY_AVAILABLE and drafts.is_cuda
+                    and not self.memory_bypass):
+                quantum_suffix_tail_fused(
+                    drafts[:, :outer_k], self.draft_token_confidence_probs[:n, :outer_k],
+                    sd[:n, :outer_k], self.suffix.draft_token_confidence_probs[:n, :outer_k],
+                    self.suffix.num_valid[:n], self.suffix.last_bucket,
+                    self.suffix.accept_stats, self.match_prior, idx, None,
+                    outer_k=outer_k, tail_start=dlen,
+                    match_prior_alpha=self.match_prior_alpha,
+                    match_prior_scale=self.match_prior_scale,
+                    corpus_prior_scale=1.0,
+                    suffix_ucb=0.0)
+                suffix_tail_fused = True
+            if self.suffix.enable_adaptive_verification and not suffix_tail_fused:
                 bucket = self.suffix.last_bucket[idx].long().clamp_min(0)
                 stats = self.suffix.accept_stats[bucket, :outer_k].float()
                 acc, obs = stats[:, :, 0], stats[:, :, 1]
@@ -679,9 +710,10 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                 cur = self.draft_token_confidence_probs[:n, :outer_k]
                 self.draft_token_confidence_probs[:n, :outer_k] = torch.where(use, sc0, cur)
             else:
-                drafts[:, dlen:outer_k] = sd[:n, dlen:outer_k]
-                self.draft_token_confidence_probs[:n, dlen:outer_k] = (
-                    self.suffix.draft_token_confidence_probs[:n, dlen:outer_k])
+                if not suffix_tail_fused:
+                    drafts[:, dlen:outer_k] = sd[:n, dlen:outer_k]
+                    self.draft_token_confidence_probs[:n, dlen:outer_k] = (
+                        self.suffix.draft_token_confidence_probs[:n, dlen:outer_k])
         if drafts is None:
             raise RuntimeError("quantumd memory bypass requires adaptive verification confidences")
         fused_memory_applied = False

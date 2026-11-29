@@ -170,3 +170,123 @@ except Exception:  # pragma: no cover
 
     def quantum_memory_tail_fused(*args, **kwargs):
         raise RuntimeError("Triton memory kernel is unavailable")
+
+try:
+    @triton.jit
+    def _quantum_suffix_tail_kernel(
+        drafts_ptr,  # [B,K] int64 output chain; tail mutated
+        conf_ptr,  # [B,K] fp32 output confidence; tail mutated
+        suffix_drafts_ptr,  # [B,K] int64
+        suffix_conf_ptr,  # [B,K] fp32 output/input
+        num_valid_ptr,  # [B] int32
+        last_bucket_ptr,  # [R] int32 persistent rows
+        accept_stats_ptr,  # [NB,K,2] int64/float-readable
+        match_prior_ptr,  # [9] fp32
+        idx_mapping_ptr,  # [B]
+        gate_ptr,  # [R,2] fp32 optional bypass output
+        drafts_stride,
+        conf_stride,
+        sd_stride,
+        sc_stride,
+        stats_stride,
+        mask_stride,
+        outer_k,
+        tail_start,
+        match_prior_alpha,
+        match_prior_scale,
+        corpus_prior_scale,
+        suffix_ucb,
+        WRITE_GATE: tl.constexpr,
+        K_PO2: tl.constexpr,
+    ):
+        b = tl.program_id(0).to(tl.int64)
+        req = tl.load(idx_mapping_ptr + b).to(tl.int64)
+        bucket = tl.load(last_bucket_ptr + req).to(tl.int64)
+        bucket = tl.maximum(bucket, 0)
+        len_bucket = bucket % 9
+        is_corpus = bucket // 9 == 1
+
+        pos = tl.arange(0, K_PO2).to(tl.int64)
+        active = pos < outer_k
+        stat_base = accept_stats_ptr + bucket * stats_stride + pos * 2
+        acc = tl.load(stat_base, mask=active, other=0).to(tl.float32)
+        obs = tl.load(stat_base + 1, mask=active, other=0).to(tl.float32)
+        pri = tl.load(match_prior_ptr + len_bucket).to(tl.float32) * match_prior_scale
+        pri = tl.where(is_corpus, pri * corpus_prior_scale, pri)
+        conf = (acc + pri * match_prior_alpha) / (obs + match_prior_alpha)
+        if suffix_ucb != 0.0:
+            conf = conf + suffix_ucb / tl.sqrt(obs + 1.0)
+            conf = tl.minimum(conf, 0.99)
+        valid = tl.load(num_valid_ptr + b).to(tl.int64) > pos
+        conf = tl.where(active & valid, conf, 0.0)
+        tl.store(suffix_conf_ptr + b * sc_stride + pos, conf, mask=active)
+
+        tail = active & (pos >= tail_start)
+        tok = tl.load(suffix_drafts_ptr + b * sd_stride + pos, mask=tail, other=-1)
+        tl.store(drafts_ptr + b * drafts_stride + pos, tok, mask=tail)
+        tl.store(conf_ptr + b * conf_stride + pos, conf, mask=tail)
+
+        if WRITE_GATE:
+            logs = tl.log(tl.maximum(conf, 1e-3))
+            # Invalid/out-of-range positions are already zero confidence, so their
+            # log penalty correctly suppresses survival unless the chain is full.
+            survival = tl.exp(tl.sum(tl.where(active, logs, 0.0), axis=0))
+            nv = tl.load(num_valid_ptr + b).to(tl.int64)
+            full = (nv >= outer_k).to(tl.float32)
+            tl.store(gate_ptr + req * 2, full)
+            tl.store(gate_ptr + req * 2 + 1, survival)
+
+    def quantum_suffix_tail_fused(
+        drafts: torch.Tensor,
+        conf: torch.Tensor,
+        suffix_drafts: torch.Tensor,
+        suffix_conf: torch.Tensor,
+        num_valid: torch.Tensor,
+        last_bucket: torch.Tensor,
+        accept_stats: torch.Tensor,
+        match_prior: torch.Tensor,
+        idx_mapping: torch.Tensor,
+        gate: torch.Tensor | None,
+        outer_k: int,
+        tail_start: int,
+        match_prior_alpha: float,
+        match_prior_scale: float,
+        corpus_prior_scale: float = 1.0,
+        suffix_ucb: float = 0.0,
+    ) -> None:
+        n = drafts.shape[0]
+        if n == 0:
+            return
+        K = drafts.shape[1]
+        write_gate = gate is not None
+        if gate is None:
+            gate = num_valid
+        _quantum_suffix_tail_kernel[(n,)](
+            drafts,
+            conf,
+            suffix_drafts,
+            suffix_conf,
+            num_valid,
+            last_bucket,
+            accept_stats,
+            match_prior,
+            idx_mapping,
+            gate,
+            drafts.stride(0),
+            conf.stride(0),
+            suffix_drafts.stride(0),
+            suffix_conf.stride(0),
+            accept_stats.stride(0),
+            0,
+            outer_k,
+            tail_start,
+            float(match_prior_alpha),
+            float(match_prior_scale),
+            float(corpus_prior_scale),
+            float(suffix_ucb),
+            WRITE_GATE=write_gate,
+            K_PO2=triton.next_power_of_2(max(K, 1)),
+            num_warps=1,
+        )
+except Exception:
+    pass

@@ -84,3 +84,45 @@ def test_fused_memory_tail_matches_reference_without_measurements():
 
 def test_fused_memory_tail_matches_amplitude_reference():
     run_case(use_meas=True, use_amp=True)
+
+
+def test_fused_suffix_tail_matches_torch_reference():
+    from quantum_infer_vllm.memory_kernels import quantum_suffix_tail_fused
+    torch.manual_seed(4)
+    B, R, K, outer = 3, 4, 12, 10
+    drafts = torch.randint(0, 100, (B, K), dtype=torch.int64)
+    conf = torch.rand(B, K) * .2
+    sd = torch.randint(100, 200, (B, K), dtype=torch.int64)
+    sc = torch.zeros(B, K)
+    num_valid = torch.tensor([10, 7, 12], dtype=torch.int32)
+    last_bucket = torch.tensor([0, 5, 10, 17], dtype=torch.int32)
+    stats = torch.randint(0, 8, (18, K, 2), dtype=torch.int64)
+    pri = torch.linspace(.2, .95, 9)
+    idx = torch.tensor([2, 0, 3], dtype=torch.int64)
+    gate = torch.zeros(R, 2)
+    alpha, scale, cscale, ucb = 8.0, .7, .5, .1
+    quantum_suffix_tail_fused(drafts[:, :outer], conf[:, :outer], sd[:, :outer], sc[:, :outer],
+                              num_valid, last_bucket, stats, pri, idx, gate,
+                              outer_k=outer, tail_start=2, match_prior_alpha=alpha,
+                              match_prior_scale=scale, corpus_prior_scale=cscale,
+                              suffix_ucb=ucb)
+    exp_sc = torch.zeros_like(sc)
+    exp_gate = torch.zeros_like(gate)
+    for b in range(B):
+        req = int(idx[b]); bucket = max(int(last_bucket[req]), 0)
+        for pos in range(outer):
+            acc = float(stats[bucket, pos, 0]); obs = float(stats[bucket, pos, 1])
+            pr = float(pri[bucket % 9]) * scale
+            if bucket // 9 == 1: pr *= cscale
+            cf = (acc + pr * alpha) / (obs + alpha)
+            cf = min(cf + ucb / ((obs + 1) ** .5), .99)
+            if pos >= int(num_valid[b]): cf = 0.0
+            exp_sc[b, pos] = cf
+        exp_gate[req, 0] = float(int(num_valid[b]) >= outer)
+        vals = [max(float(exp_sc[b, p]), 1e-3) for p in range(outer)]
+        import math
+        exp_gate[req, 1] = math.exp(sum(math.log(x) for x in vals))
+    assert torch.allclose(sc[:, :outer], exp_sc[:, :outer], atol=2e-6)
+    assert torch.equal(drafts[:, 2:outer], sd[:, 2:outer])
+    assert torch.equal(conf[:, 2:outer], sc[:, 2:outer])
+    assert torch.allclose(gate, exp_gate, atol=2e-5)
