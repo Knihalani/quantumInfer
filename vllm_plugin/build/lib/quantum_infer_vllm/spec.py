@@ -174,11 +174,13 @@ class QuantumSpeculator(MTPSpeculator):
                 # follow. Compare survival probability of the two complete chains.
                 mc = self.draft_token_confidence_probs[idx, :outer_k].clamp_min(1e-3)
                 sc = self.suffix.draft_token_confidence_probs[idx, :outer_k].clamp_min(1e-3)
-                ms = mc.prod(dim=1)
-                ss = sc.prod(dim=1)
+                # Compare in log space: K=12/16 chain survivals routinely underflow
+                # fp32 products to zero, which would disable the whole-chain switch.
+                ms = mc.log().sum(dim=1)
+                ss = sc.log().sum(dim=1)
                 # A long exact suffix match is strong evidence even before its online
                 # acceptance statistics warm up.
-                take = (ss > ms * (1.0 + self.mix_margin))[:, None]
+                take = (ss > ms + torch.log1p(torch.tensor(self.mix_margin, device=ms.device)))[:, None]
                 drafts[:, :outer_k] = torch.where(take, sd[:n, :outer_k], drafts[:, :outer_k])
                 self.draft_token_confidence_probs[idx, :outer_k] = torch.where(
                     take, sc, self.draft_token_confidence_probs[idx, :outer_k])
