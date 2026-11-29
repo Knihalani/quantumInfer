@@ -107,3 +107,5 @@ Added a production-fused absolute-position measurement ring. Unlike the original
 The ring is associative: four parallel causal universes per absolute position by default, with same-universe replacement, empty-way insertion, and hash eviction. CPU/Triton-interpreter tests cover absolute-position survival, stochastic seeded capture, causal-context gating, cascade reversion, and parallel-universe selection. Full suite: 32/32 passing. This is exactness-preserving because all replayed tokens remain proposals verified by the target model.
 
 Also corrected measurement capture for nonzero temperature: it now reproduces vLLM's seeded Murmur3/Gumbel measurement stream rather than incorrectly storing deterministic argmax measurements, and enlarged the fused capture scan block to 8192 vocabulary lanes.
+
+Measurement capture now runs on a side CUDA stream overlapped with rejection sampling, with an event dependency only when the next proposal consumes the measurement rings. NPM `quantuminfer@0.2.5` / plugin `0.3.2` contain the associative ring, causal cascade, stochastic capture, and overlapped capture work.
