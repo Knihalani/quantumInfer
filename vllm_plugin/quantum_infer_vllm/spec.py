@@ -319,3 +319,188 @@ def register():
     except ValueError as e:
         if "already registered" not in str(e):
             raise
+
+# --- Experimental DSpark-backed quantum memory extension ---
+from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+
+
+class QuantumDSparkSpeculatorConfig(DSparkSpeculatorConfig):
+    base_method = "quantumd"
+    supported_options = DSparkSpeculatorConfig.supported_options | {"speculator_options"}
+    speculator_class = "quantum_infer_vllm.spec.QuantumDSparkSpeculator"
+
+
+class QuantumDSparkSpeculator(DSparkSpeculator):
+    """DSpark parallel prefix plus coherent suffix/Jacobi memory tail.
+
+    The DSpark checkpoint has block_size 8. Keep its parallel query block at eight
+    tokens while vLLM's outer verification chain can be longer; retrospective
+    measurement memory fills the tail without any extra sequential draft pass.
+    """
+
+    def __init__(self, vllm_config, device, req_states=None):
+        super().__init__(vllm_config, device)
+        assert req_states is not None
+        self.req_states = req_states
+        spec_opts = getattr(vllm_config.speculative_config, "speculator_options", None) or {}
+
+        def opt(name, env_name, default, cast):
+            return cast(spec_opts.get(name, os.environ.get(env_name, str(default))))
+
+        self.dspark_len = opt("dspark_len", "QUANTUM_DSPARK_LEN", 8, int)
+        self.num_query_per_req = min(self.dspark_len, self.num_speculative_steps)
+        self._anchor_idx = (torch.arange(self.max_num_reqs, dtype=torch.int64, device=device)
+                            * self.num_query_per_req)
+        self.use_suffix = opt("suffix", "QUANTUM_SUFFIX", 1, int) != 0
+        self.suffix_max_batch = opt("suffix_max_batch", "QUANTUM_SUFFIX_MAX_BATCH", 32, int)
+        self.mix_mode = str(spec_opts.get("mix", os.environ.get("QUANTUM_MIX", "tail")))
+        self.mix_margin = opt("mix_margin", "QUANTUM_MIX_MARGIN", 0.10, float)
+        self.stitch_min_overlap = opt("stitch_min_overlap", "QUANTUM_STITCH_MIN_OVERLAP", 2, int)
+        self.use_jacobi = opt("jacobi", "QUANTUM_JACOBI", 1, int) != 0
+        self.use_measurements = opt("measurements", "QUANTUM_MEAS", 1, int) != 0
+        self.suffix = SuffixSpeculator(vllm_config, device, req_states) if self.use_suffix else None
+        K = self.num_speculative_steps
+        self.prev_drafts = torch.full((self.max_num_reqs, K), -1, dtype=torch.int64, device=device)
+        self.prev_len = torch.zeros(self.max_num_reqs, dtype=torch.int64, device=device)
+        self.pos_arange = torch.arange(K, device=device)
+        self.match_prior = torch.tensor([0.20, 0.30, 0.45, 0.55, 0.65, 0.72, 0.82, 0.90, 0.95],
+                                        device=device, dtype=torch.float32)
+        self.match_prior_alpha = float(os.environ.get("QUANTUM_MATCH_PRIOR_ALPHA", "8"))
+        self.measurements = torch.full((self.max_num_reqs, K + 1), -1, dtype=torch.int64, device=device)
+        self.jacobi_mask = torch.zeros((self.max_num_reqs, K), dtype=torch.bool, device=device)
+        self.jacobi_stats = torch.zeros((K, 2), dtype=torch.float32, device=device)
+        self.jacobi_prior = float(os.environ.get("QUANTUM_JACOBI_PRIOR", "0.55"))
+        self.jacobi_prior_alpha = float(os.environ.get("QUANTUM_JACOBI_PRIOR_ALPHA", "8"))
+        if self.use_measurements:
+            global _MEASUREMENTS, _MEASUREMENT_MARGINS
+            _MEASUREMENTS = self.measurements
+            _MEASUREMENT_MARGINS = None
+            _measurement_capture_patch()
+
+    def add_request(self, req_index: int) -> None:
+        super().add_request(req_index)
+        self.prev_drafts[req_index].fill_(-1)
+        self.prev_len[req_index] = 0
+        if self.suffix is not None:
+            self.suffix.add_request(req_index)
+
+    def on_requests_finished(self, finished_req_ids):
+        super().on_requests_finished(finished_req_ids)
+        if self.suffix is not None:
+            self.suffix.on_requests_finished(finished_req_ids)
+
+    def reset_state(self) -> None:
+        super().reset_state()
+        self.prev_drafts.fill_(-1)
+        self.prev_len.zero_()
+        if self.suffix is not None:
+            self.suffix.reset_state()
+
+    def propose(self, input_batch, attn_metadata, slot_mappings, last_hidden_states,
+                aux_hidden_states, num_sampled, num_rejected, last_sampled,
+                next_prefill_tokens, temperature, seeds, dp_sync_state=None,
+                dummy_run=False, skip_attn_for_dummy_run=False, mm_inputs=None,
+                is_profile=False, num_speculative_tokens=None):
+        outer_k = self.num_speculative_steps if num_speculative_tokens is None else num_speculative_tokens
+        drafts = super().propose(
+            input_batch, attn_metadata, slot_mappings, last_hidden_states, aux_hidden_states,
+            num_sampled, num_rejected, last_sampled, next_prefill_tokens, temperature, seeds,
+            dp_sync_state=dp_sync_state, dummy_run=dummy_run,
+            skip_attn_for_dummy_run=skip_attn_for_dummy_run, mm_inputs=mm_inputs,
+            is_profile=is_profile, num_speculative_tokens=num_speculative_tokens)
+        if dummy_run:
+            return drafts
+        n = input_batch.num_reqs
+        idx = input_batch.idx_mapping
+        K = self.num_speculative_steps
+        dlen = min(self.dspark_len, outer_k)
+        if dlen < outer_k:
+            drafts[:, dlen:outer_k] = -1
+        if self.use_jacobi:
+            pos = self.pos_arange.unsqueeze(0)
+            accepted = (num_sampled.long() - 1).clamp_min(0)
+            verified = accepted + num_rejected.long()
+            observed = ((pos <= accepted.unsqueeze(1)) & (pos < verified.unsqueeze(1))
+                        & self.jacobi_mask[idx])
+            hit = observed & (pos < accepted.unsqueeze(1))
+            self.jacobi_stats[:, 0] += hit.sum(dim=0).float()
+            self.jacobi_stats[:, 1] += observed.sum(dim=0).float()
+            self.jacobi_mask[idx, :] = False
+        if self.suffix is not None and n <= self.suffix_max_batch:
+            sd = self.suffix.propose(
+                input_batch, attn_metadata, slot_mappings, last_hidden_states, aux_hidden_states,
+                num_sampled, num_rejected, last_sampled, next_prefill_tokens, temperature, seeds,
+                dp_sync_state=dp_sync_state, dummy_run=dummy_run,
+                skip_attn_for_dummy_run=skip_attn_for_dummy_run, mm_inputs=mm_inputs,
+                is_profile=is_profile, num_speculative_tokens=outer_k)
+            if self.suffix.enable_adaptive_verification:
+                bucket = self.suffix.last_bucket[idx].long().clamp_min(0)
+                stats = self.suffix.accept_stats[bucket, :outer_k].float()
+                acc, obs = stats[:, :, 0], stats[:, :, 1]
+                prior = self.match_prior[(bucket % 9).clamp(max=8)].unsqueeze(1) * self.match_prior_scale
+                conf = (acc + prior * self.match_prior_alpha) / (obs + self.match_prior_alpha)
+                valid = self.suffix.num_valid[:n].unsqueeze(1) > self.pos_arange[:outer_k].unsqueeze(0)
+                self.suffix.draft_token_confidence_probs[:n, :outer_k] = torch.where(
+                    valid, conf, torch.zeros_like(conf))
+            if self.mix_mode == "confidence":
+                mc = self.draft_token_confidence_probs[:n, :outer_k].clamp_min(1e-3)
+                sc = self.suffix.draft_token_confidence_probs[:n, :outer_k].clamp_min(1e-3)
+                take = (sc.log().sum(dim=1) > mc.log().sum(dim=1)
+                        + torch.log1p(torch.tensor(self.mix_margin, device=sc.device)))[:, None]
+                drafts[:, :outer_k] = torch.where(take, sd[:n, :outer_k], drafts[:, :outer_k])
+                self.draft_token_confidence_probs[:n, :outer_k] = torch.where(
+                    take, sc, self.draft_token_confidence_probs[:n, :outer_k])
+            elif self.mix_mode == "stitch":
+                matches = (sd[:n, :outer_k] == drafts[:, :outer_k]).long()
+                overlap = torch.cumprod(matches, dim=1).sum(dim=1)
+                tail_pos = self.pos_arange[:outer_k].unsqueeze(0) >= overlap.unsqueeze(1)
+                sc0 = self.suffix.draft_token_confidence_probs[:n, :outer_k].clamp_min(1e-3)
+                mc0 = self.draft_token_confidence_probs[:n, :outer_k].clamp_min(1e-3)
+                sl = (sc0.log() * tail_pos).sum(dim=1)
+                ml = (mc0.log() * tail_pos).sum(dim=1)
+                can = ((overlap >= self.stitch_min_overlap)
+                       & (sl > ml + torch.log1p(torch.tensor(self.mix_margin, device=sl.device))))[:, None]
+                use = can & tail_pos
+                drafts[:, :outer_k] = torch.where(use, sd[:n, :outer_k], drafts[:, :outer_k])
+                cur = self.draft_token_confidence_probs[:n, :outer_k]
+                self.draft_token_confidence_probs[:n, :outer_k] = torch.where(use, sc0, cur)
+            else:
+                drafts[:, dlen:outer_k] = sd[:n, dlen:outer_k]
+                self.draft_token_confidence_probs[:n, dlen:outer_k] = (
+                    self.suffix.draft_token_confidence_probs[:n, dlen:outer_k])
+        if self.use_jacobi and dlen < outer_k:
+            cur = self.req_states.total_len.gpu[idx].long()
+            shift = (cur - self.prev_len[idx]).clamp(0, K - 1)
+            src = self.pos_arange[:outer_k].unsqueeze(0) + shift.unsqueeze(1)
+            valid_draft = (src < K) & (shift.unsqueeze(1) > 0)
+            valid_meas = (src <= K) & (shift.unsqueeze(1) > 0)
+            jac = torch.gather(self.prev_drafts[idx], 1, src.clamp(max=K - 1))
+            live = valid_draft
+            if self.use_measurements:
+                jac_meas = torch.gather(self.measurements[idx], 1, src.clamp(max=K))
+                use_meas = valid_meas & (jac_meas >= 0)
+                jac = torch.where(use_meas, jac_meas, jac)
+                live = use_meas | (valid_draft & ~use_meas)
+            tail = slice(max(dlen, 1), outer_k)
+            ok = live[:, tail] & (jac[:, tail] >= 0)
+            drafts[:, tail] = torch.where(ok, jac[:, tail], drafts[:, tail])
+            js = self.jacobi_stats[tail, :]
+            jc = ((js[:, 0] + self.jacobi_prior * self.jacobi_prior_alpha)
+                  / (js[:, 1] + self.jacobi_prior_alpha))
+            jgrid = jc.unsqueeze(0).expand_as(self.draft_token_confidence_probs[:n, tail])
+            self.draft_token_confidence_probs[:n, tail] = torch.where(
+                ok, jgrid, self.draft_token_confidence_probs[:n, tail])
+            self.jacobi_mask[idx, tail] = self.jacobi_mask[idx, tail] | ok
+        self.prev_drafts[idx, :outer_k] = drafts[:, :outer_k]
+        self.prev_len[idx] = self.req_states.total_len.gpu[idx].long()
+        if self.use_measurements:
+            self.measurements.fill_(-1)
+        return drafts
+
+
+try:
+    register_speculative_method("quantumd", QuantumDSparkSpeculatorConfig)
+except ValueError as e:
+    if "already registered" not in str(e):
+        raise
