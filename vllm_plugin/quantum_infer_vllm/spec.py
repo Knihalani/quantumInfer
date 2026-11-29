@@ -28,6 +28,7 @@ except Exception:
 
 _MEASUREMENTS = None
 _MEASUREMENT_MARGINS = None
+_MEASUREMENT_ALT = None
 _ORIGINAL_REJECTION_SAMPLE = None
 
 
@@ -49,10 +50,14 @@ def _measurement_capture_patch():
                 flat = (expanded_idx_mapping.long() * (num_steps + 1)
                         + expanded_local_pos.long())
                 _MEASUREMENTS.view(-1).index_copy_(0, flat, vals)
-                if _MEASUREMENT_MARGINS is not None:
-                    top2 = torch.topk(target_logits, 2, dim=-1).values
-                    margins = (top2[..., 0] - top2[..., 1]).clamp(0.0, 50.0)
-                    _MEASUREMENT_MARGINS.view(-1).index_copy_(0, flat, margins)
+                if _MEASUREMENT_MARGINS is not None or _MEASUREMENT_ALT is not None:
+                    top2 = torch.topk(target_logits, 2, dim=-1)
+                    if _MEASUREMENT_MARGINS is not None:
+                        margins = (top2.values[..., 0] - top2.values[..., 1]).clamp(0.0, 50.0)
+                        _MEASUREMENT_MARGINS.view(-1).index_copy_(0, flat, margins)
+                    if _MEASUREMENT_ALT is not None:
+                        alt = top2.indices[..., 1]
+                        _MEASUREMENT_ALT.view(-1).index_copy_(0, flat, alt)
             except Exception:
                 pass
         return _ORIGINAL_REJECTION_SAMPLE(target_logits, *args, **kwargs)
@@ -93,6 +98,7 @@ class QuantumSpeculator(MTPSpeculator):
         self.use_measurement_field = opt("measurement_field", "QUANTUM_MEAS_FIELD", 0, int) != 0
         self.field_min_conf = opt("field_min_conf", "QUANTUM_FIELD_MIN_CONF", 0.55, float)
         self.field_rounds = opt("field_rounds", "QUANTUM_FIELD_ROUNDS", 2, int)
+        self.use_branch_memory = opt("branch_memory", "QUANTUM_BRANCH_MEMORY", 0, int) != 0
         if self.memory_bypass:
             # Double-buffered pinned CPU gates let the host use last step's eligibility
             # without synchronizing on the current step's GPU confidence computation.
@@ -127,6 +133,7 @@ class QuantumSpeculator(MTPSpeculator):
         self.corpus_prior_scale = float(os.environ.get("QUANTUM_CORPUS_PRIOR_SCALE", "1"))
         self.measurements = torch.full((self.max_num_reqs, K + 1), -1, dtype=torch.int64, device=device)
         self.measurement_margins = torch.zeros((self.max_num_reqs, K + 1), dtype=torch.float32, device=device)
+        self.measurement_alt = torch.full((self.max_num_reqs, K + 1), -1, dtype=torch.int64, device=device)
         self.measurement_field = None
         if self.use_measurement_field and TRITON_FIELD_AVAILABLE and device.type == "cuda":
             self.measurement_field = ContextMeasurementField(
@@ -137,9 +144,10 @@ class QuantumSpeculator(MTPSpeculator):
         self.jacobi_prior_alpha = float(os.environ.get("QUANTUM_JACOBI_PRIOR_ALPHA", "8"))
         self.jacobi_ucb = float(os.environ.get("QUANTUM_JACOBI_UCB", "0"))
         if self.use_measurements:
-            global _MEASUREMENTS, _MEASUREMENT_MARGINS
+            global _MEASUREMENTS, _MEASUREMENT_MARGINS, _MEASUREMENT_ALT
             _MEASUREMENTS = self.measurements
             _MEASUREMENT_MARGINS = self.measurement_margins if self.use_amplitude else None
+            _MEASUREMENT_ALT = self.measurement_alt if self.use_branch_memory else None
             _measurement_capture_patch()
 
     def add_request(self, req_index: int) -> None:
@@ -202,22 +210,7 @@ class QuantumSpeculator(MTPSpeculator):
                 dp_sync_state=dp_sync_state, dummy_run=dummy_run,
                 skip_attn_for_dummy_run=skip_attn_for_dummy_run, mm_inputs=mm_inputs,
                 is_profile=is_profile, num_speculative_tokens=outer_k)
-            suffix_tail_fused = False
-            if (self.mix_mode == "tail" and self.suffix.enable_adaptive_verification
-                    and self.fused_memory and TRITON_MEMORY_AVAILABLE and drafts.is_cuda
-                    and not self.memory_bypass):
-                quantum_suffix_tail_fused(
-                    drafts[:, :outer_k], self.draft_token_confidence_probs[:n, :outer_k],
-                    sd[:n, :outer_k], self.suffix.draft_token_confidence_probs[:n, :outer_k],
-                    self.suffix.num_valid[:n], self.suffix.last_bucket,
-                    self.suffix.accept_stats, self.match_prior, idx, None,
-                    outer_k=outer_k, tail_start=mtp_k,
-                    match_prior_alpha=self.match_prior_alpha,
-                    match_prior_scale=self.match_prior_scale,
-                    corpus_prior_scale=self.corpus_prior_scale,
-                    suffix_ucb=self.suffix_ucb)
-                suffix_tail_fused = True
-            if self.suffix.enable_adaptive_verification and not suffix_tail_fused:
+            if self.suffix.enable_adaptive_verification:
                 bucket = self.suffix.last_bucket[idx].long().clamp_min(0)
                 stats = self.suffix.accept_stats[bucket, :outer_k].float()
                 acc = stats[:, :, 0]
@@ -332,7 +325,22 @@ class QuantumSpeculator(MTPSpeculator):
                 dp_sync_state=dp_sync_state, dummy_run=dummy_run,
                 skip_attn_for_dummy_run=skip_attn_for_dummy_run, mm_inputs=mm_inputs,
                 is_profile=is_profile, num_speculative_tokens=outer_k)
-            if self.suffix.enable_adaptive_verification:
+            suffix_tail_fused = False
+            if (self.mix_mode == "tail" and self.suffix.enable_adaptive_verification
+                    and self.fused_memory and TRITON_MEMORY_AVAILABLE and drafts.is_cuda
+                    and not self.memory_bypass):
+                quantum_suffix_tail_fused(
+                    drafts[:, :outer_k], self.draft_token_confidence_probs[:n, :outer_k],
+                    sd[:n, :outer_k], self.suffix.draft_token_confidence_probs[:n, :outer_k],
+                    self.suffix.num_valid[:n], self.suffix.last_bucket,
+                    self.suffix.accept_stats, self.match_prior, idx, None,
+                    outer_k=outer_k, tail_start=mtp_k,
+                    match_prior_alpha=self.match_prior_alpha,
+                    match_prior_scale=self.match_prior_scale,
+                    corpus_prior_scale=self.corpus_prior_scale,
+                    suffix_ucb=self.suffix_ucb)
+                suffix_tail_fused = True
+            if self.suffix.enable_adaptive_verification and not suffix_tail_fused:
                 bucket = self.suffix.last_bucket[idx].long().clamp_min(0)
                 stats = self.suffix.accept_stats[bucket, :outer_k].float()
                 acc = stats[:, :, 0]
@@ -532,6 +540,7 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         self.use_measurement_field = opt("measurement_field", "QUANTUM_MEAS_FIELD", 0, int) != 0
         self.field_min_conf = opt("field_min_conf", "QUANTUM_FIELD_MIN_CONF", 0.55, float)
         self.field_rounds = opt("field_rounds", "QUANTUM_FIELD_ROUNDS", 2, int)
+        self.use_branch_memory = opt("branch_memory", "QUANTUM_BRANCH_MEMORY", 0, int) != 0
         self.memory_stream = None
         self.memory_event = None
         if self.suffix is not None and device.type == "cuda" and self.memory_stream_enabled:
@@ -549,6 +558,7 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
             self._bypass_locked = set()
         self.measurements = torch.full((self.max_num_reqs, K + 1), -1, dtype=torch.int64, device=device)
         self.measurement_margins = torch.zeros((self.max_num_reqs, K + 1), dtype=torch.float32, device=device)
+        self.measurement_alt = torch.full((self.max_num_reqs, K + 1), -1, dtype=torch.int64, device=device)
         self.measurement_field = None
         if self.use_measurement_field and TRITON_FIELD_AVAILABLE and device.type == "cuda":
             self.measurement_field = ContextMeasurementField(
@@ -558,9 +568,10 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         self.jacobi_prior = float(os.environ.get("QUANTUM_JACOBI_PRIOR", "0.55"))
         self.jacobi_prior_alpha = float(os.environ.get("QUANTUM_JACOBI_PRIOR_ALPHA", "8"))
         if self.use_measurements:
-            global _MEASUREMENTS, _MEASUREMENT_MARGINS
+            global _MEASUREMENTS, _MEASUREMENT_MARGINS, _MEASUREMENT_ALT
             _MEASUREMENTS = self.measurements
             _MEASUREMENT_MARGINS = None
+            _MEASUREMENT_ALT = self.measurement_alt if self.use_branch_memory else None
             _measurement_capture_patch()
 
     def add_request(self, req_index: int) -> None:
