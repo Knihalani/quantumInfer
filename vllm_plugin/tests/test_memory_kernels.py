@@ -256,3 +256,25 @@ def test_measurement_coherence_requires_matching_causal_context():
 
     assert run(True) == 50
     assert run(False) == 20
+
+
+def test_capture_top2_boundary_vocab_and_ties():
+    from quantum_infer_vllm.memory_kernels import capture_measurement_top2
+    rows, vocab, R, K = 2, 37, 1, 2
+    logits = torch.zeros(rows, vocab)
+    logits[0, 5] = 3.0
+    logits[0, 9] = 2.0
+    logits[1, 4] = 1.0
+    logits[1, 7] = 1.0
+    idx = torch.zeros(rows, dtype=torch.int64)
+    pos = torch.tensor([0, 1], dtype=torch.int64)
+    meas = torch.full((R, K + 1), -1, dtype=torch.int64)
+    marg = torch.zeros(R, K + 1)
+    alt = torch.full((R, K + 1), -1, dtype=torch.int64)
+    capture_measurement_top2(logits, idx, pos, meas, marg, alt, K, block=64)
+    assert int(meas[0, 0]) == 5
+    assert int(alt[0, 0]) == 9
+    assert abs(float(marg[0, 0]) - 1.0) < 1e-6
+    assert int(meas[0, 1]) in (4, 7)
+    assert int(alt[0, 1]) in (4, 7)
+    assert abs(float(marg[0, 1])) < 1e-6
