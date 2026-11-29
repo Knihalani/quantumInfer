@@ -35,3 +35,10 @@ External production context: [InferenceX GLM-5.3 on B200](https://inferencex.sem
 | quantum2 unconditional stitch | 412.8 | 310.8 | 5.54 | 4.06 |
 
 Key finding: quantum measurement memory is the first configuration tested that materially improves natural-chat acceptance, reaching 4.98 verified tokens/pass. Its current weakness is cost calibration, not acceptance quality. Per-position measurements show strong gains at positions 2-6 but positions 7-11 of a K12 chain are almost dead because a long accepted jump shifts them beyond the retrospective measurement horizon. The next optimization is truthful chain trimming/prior calibration rather than more blind depth.
+
+## Production caveats discovered overnight
+
+- Exact speculative verification means the proposer cannot intentionally change the sampled distribution. Greedy token streams can still diverge after near ties when verification batch shapes change reduction order in FP8/BF16 kernels; quantum2 matched the MTP control for 58/64 initial greedy code tokens and 31/64 chat tokens before diverging. Treat bitwise greedy continuation equality across different speculative shapes as a numerical reproducibility problem, not proof of semantic contamination.
+- Adaptive verification is not automatically a win. MTP5 adaptive was slower than fixed MTP5, while MTP8 adaptive was much faster on code and slower on chat. Cost-aware use must be workload-dependent.
+- The measurement-memory fixed point has a finite horizon: after a long accepted jump, deep positions leave the K+1 target-measurement window. Blindly extending chains therefore creates dead tail work; the production proposer must price horizon coverage honestly.
+- NPM publication is live as `quantuminfer@0.2.0`. The Python plugin itself is installed from the public Git repository until a PyPI token is available.
