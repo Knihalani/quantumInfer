@@ -350,6 +350,13 @@ class QuantumSpeculator(MTPSpeculator):
                         chain_conf = torch.where(use_jac, jgrid, chain_conf)
                         self.jacobi_mask[idx, :outer_k] = self.jacobi_mask[idx, :outer_k] | use_jac
                     self.draft_token_confidence_probs[:n, :outer_k] = chain_conf
+                    if (self.probe_period > 0 and TRITON_MEMORY_AVAILABLE
+                            and self.draft_token_confidence_probs.is_cuda):
+                        quantum_probe_waveform(
+                            self.draft_token_confidence_probs[:n, :outer_k],
+                            self.probe_phase, idx, num_sampled, outer_k,
+                            self.probe_period, self.probe_width, self.probe_confidence,
+                            adaptive=self.probe_adaptive)
                     if not fused_bypass_memory:
                         self.prev_drafts[idx, :outer_k] = drafts
                     if not fused_bypass_memory:
@@ -895,6 +902,13 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                             chain_conf = torch.where(use_jac, jgrid, chain_conf)
                             self.jacobi_mask[idx, :outer_k] = self.jacobi_mask[idx, :outer_k] | use_jac
                         self.draft_token_confidence_probs[:n, :outer_k] = chain_conf
+                        if (self.probe_period > 0 and TRITON_MEMORY_AVAILABLE
+                                and self.draft_token_confidence_probs.is_cuda):
+                            quantum_probe_waveform(
+                                self.draft_token_confidence_probs[:n, :outer_k],
+                                self.probe_phase, idx, num_sampled, outer_k,
+                                self.probe_period, self.probe_width, self.probe_confidence,
+                                adaptive=self.probe_adaptive)
                         if not fused_bypass_memory:
                             self.prev_drafts[idx, :outer_k] = drafts
                             self.prev_len[idx] = self.req_states.total_len.gpu[idx].long()
