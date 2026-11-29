@@ -144,18 +144,18 @@ class QuantumSpeculator(MTPSpeculator):
                 prior = self.match_prior[(bucket % 9).clamp(max=8)].unsqueeze(1)
                 alpha = self.match_prior_alpha
                 conf = (acc + prior * alpha) / (obs + alpha)
-                valid = self.suffix.num_valid[idx].unsqueeze(1) > self.pos_arange[:outer_k].unsqueeze(0)
+                valid = self.suffix.num_valid[:n].unsqueeze(1) > self.pos_arange[:outer_k].unsqueeze(0)
                 conf = torch.where(valid, conf, torch.zeros_like(conf))
-                self.suffix.draft_token_confidence_probs[idx, :outer_k] = conf
+                self.suffix.draft_token_confidence_probs[:n, :outer_k] = conf
                 survival = conf.clamp_min(1e-3).log().sum(dim=1).exp()
-                full = self.suffix.num_valid[idx] >= outer_k
+                full = self.suffix.num_valid[:n] >= outer_k
                 eligible = full & (survival >= self.bypass_min_survival)
                 # Batch rows share one draft-model launch, so bypassing is all-or-nothing.
                 # The host branch is intentionally experimental and only used when the
                 # zero-draft memory mode is explicitly enabled.
                 if bool(eligible.all().item()):
                     drafts = pre_sd[:, :outer_k].clone()
-                    self.draft_token_confidence_probs[idx, :outer_k] = conf
+                    self.draft_token_confidence_probs[:n, :outer_k] = conf
                     if self.use_jacobi:
                         pos = self.pos_arange.unsqueeze(0)
                         accepted = (num_sampled.long() - 1).clamp_min(0)
@@ -213,15 +213,15 @@ class QuantumSpeculator(MTPSpeculator):
                 conf = (acc + prior * alpha) / (obs + alpha)
                 if self.suffix_ucb:
                     conf = (conf + self.suffix_ucb / torch.sqrt(obs + 1.0)).clamp(max=0.99)
-                valid = self.suffix.num_valid[idx].unsqueeze(1) > self.pos_arange[:outer_k].unsqueeze(0)
-                self.suffix.draft_token_confidence_probs[idx, :outer_k] = torch.where(
+                valid = self.suffix.num_valid[:n].unsqueeze(1) > self.pos_arange[:outer_k].unsqueeze(0)
+                self.suffix.draft_token_confidence_probs[:n, :outer_k] = torch.where(
                     valid, conf, torch.zeros_like(conf))
             if self.mix_mode == "confidence":
                 # Collapse each request to one coherent world: mixing individual positions
                 # would leave MTP suffixes conditioned on tokens they did not actually
                 # follow. Compare survival probability of the two complete chains.
-                mc = self.draft_token_confidence_probs[idx, :outer_k].clamp_min(1e-3)
-                sc = self.suffix.draft_token_confidence_probs[idx, :outer_k].clamp_min(1e-3)
+                mc = self.draft_token_confidence_probs[:n, :outer_k].clamp_min(1e-3)
+                sc = self.suffix.draft_token_confidence_probs[:n, :outer_k].clamp_min(1e-3)
                 # Compare in log space: K=12/16 chain survivals routinely underflow
                 # fp32 products to zero, which would disable the whole-chain switch.
                 ms = mc.log().sum(dim=1)
@@ -230,8 +230,8 @@ class QuantumSpeculator(MTPSpeculator):
                 # acceptance statistics warm up.
                 take = (ss > ms + torch.log1p(torch.tensor(self.mix_margin, device=ms.device)))[:, None]
                 drafts[:, :outer_k] = torch.where(take, sd[:n, :outer_k], drafts[:, :outer_k])
-                self.draft_token_confidence_probs[idx, :outer_k] = torch.where(
-                    take, sc, self.draft_token_confidence_probs[idx, :outer_k])
+                self.draft_token_confidence_probs[:n, :outer_k] = torch.where(
+                    take, sc, self.draft_token_confidence_probs[:n, :outer_k])
             elif self.mix_mode == "stitch":
                 # Coherent overlap stitching. A raw MTP-prefix/suffix-tail splice is
                 # usually conditioned on two different worlds. Here the chains may
@@ -244,15 +244,15 @@ class QuantumSpeculator(MTPSpeculator):
                 use_suffix_tail = can_stitch & tail_pos
                 drafts[:, :outer_k] = torch.where(
                     use_suffix_tail, sd[:n, :outer_k], drafts[:, :outer_k])
-                sc = self.suffix.draft_token_confidence_probs[idx, :outer_k]
-                cur = self.draft_token_confidence_probs[idx, :outer_k]
-                self.draft_token_confidence_probs[idx, :outer_k] = torch.where(
+                sc = self.suffix.draft_token_confidence_probs[:n, :outer_k]
+                cur = self.draft_token_confidence_probs[:n, :outer_k]
+                self.draft_token_confidence_probs[:n, :outer_k] = torch.where(
                     use_suffix_tail, sc, cur)
             else:
                 # MTP owns the high-confidence prefix; suffix memory extends the chain.
                 drafts[:, mtp_k:outer_k] = sd[:n, mtp_k:outer_k]
-                self.draft_token_confidence_probs[idx, mtp_k:outer_k] = (
-                    self.suffix.draft_token_confidence_probs[idx, mtp_k:outer_k])
+                self.draft_token_confidence_probs[:n, mtp_k:outer_k] = (
+                    self.suffix.draft_token_confidence_probs[:n, mtp_k:outer_k])
         if self.use_jacobi and mtp_k < outer_k:
             cur = self.req_states.total_len.gpu[idx].long()
             oldlen = self.prev_len[idx]
@@ -281,7 +281,7 @@ class QuantumSpeculator(MTPSpeculator):
                      / (jstats[:, 1] + self.jacobi_prior_alpha))
             if self.jacobi_ucb:
                 jconf = (jconf + self.jacobi_ucb / torch.sqrt(jstats[:, 1] + 1.0)).clamp(max=0.99)
-            jconf_grid = jconf.unsqueeze(0).expand_as(self.draft_token_confidence_probs[idx, tail])
+            jconf_grid = jconf.unsqueeze(0).expand_as(self.draft_token_confidence_probs[:n, tail])
             if self.use_amplitude and self.use_measurements:
                 old_margins = self.measurement_margins[idx]
                 marg = torch.gather(old_margins, 1, src.clamp(max=K))[:, tail]
@@ -289,9 +289,9 @@ class QuantumSpeculator(MTPSpeculator):
                 w = self.amplitude_weight
                 jconf_grid = torch.exp((1.0 - w) * torch.log(jconf_grid.clamp_min(1e-3))
                                        + w * torch.log(amp))
-            self.draft_token_confidence_probs[idx, tail] = torch.where(
+            self.draft_token_confidence_probs[:n, tail] = torch.where(
                 ok, jconf_grid,
-                self.draft_token_confidence_probs[idx, tail])
+                self.draft_token_confidence_probs[:n, tail])
             self.jacobi_mask[idx, tail] = self.jacobi_mask[idx, tail] | ok
         self.prev_drafts[idx, :outer_k] = drafts[:, :outer_k]
         self.prev_len[idx] = self.req_states.total_len.gpu[idx].long()
