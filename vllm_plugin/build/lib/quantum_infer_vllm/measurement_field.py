@@ -30,6 +30,8 @@ try:
         outer_k,
         min_conf,
         min_obs,
+        prior,
+        prior_alpha,
         NUM_BUCKETS: tl.constexpr,
         HASH_MUL: tl.constexpr,
         K_PO2: tl.constexpr,
@@ -59,7 +61,7 @@ try:
         ttok = tl.load(table_token_ptr + bucket, mask=active, other=-1)
         cnt = tl.load(table_count_ptr + bucket, mask=active, other=0).to(tl.float32)
         obs = tl.load(table_obs_ptr + bucket, mask=active, other=0).to(tl.float32)
-        fconf = cnt / tl.maximum(obs, 1.0)
+        fconf = (cnt + prior * prior_alpha) / (obs + prior_alpha)
         old_conf = tl.load(conf_ptr + b * conf_stride + pos, mask=active, other=0.0)
         use = (active & (tkey == keycode) & (ttok >= 0) & (obs >= min_obs)
                & (fconf >= min_conf) & (fconf > old_conf))
@@ -113,7 +115,8 @@ try:
         """GPU-resident direct-mapped contextual measurement field."""
 
         def __init__(self, max_num_reqs: int, K: int, device: torch.device,
-                     num_buckets: int = 4096, min_conf: float = 0.55, min_obs: float = 1.0):
+                     num_buckets: int = 4096, min_conf: float = 0.55, min_obs: float = 1.0,
+                     prior: float = 0.5, prior_alpha: float = 4.0):
             if num_buckets & (num_buckets - 1):
                 raise ValueError("num_buckets must be a power of two")
             self.max_num_reqs = max_num_reqs
@@ -121,6 +124,8 @@ try:
             self.num_buckets = num_buckets
             self.min_conf = min_conf
             self.min_obs = min_obs
+            self.prior = prior
+            self.prior_alpha = prior_alpha
             self.keys = torch.zeros((max_num_reqs, K), dtype=torch.int64, device=device)
             self.table_key = torch.zeros((num_buckets,), dtype=torch.int64, device=device)
             self.table_token = torch.full((num_buckets,), -1, dtype=torch.int64, device=device)
@@ -136,6 +141,7 @@ try:
                 self.keys, self.table_key, self.table_token, self.table_count, self.table_obs,
                 token_ids.stride(0), drafts.stride(0), conf.stride(0), self.keys.stride(0),
                 outer_k, float(self.min_conf), float(self.min_obs),
+                float(self.prior), float(self.prior_alpha),
                 NUM_BUCKETS=self.num_buckets, HASH_MUL=1099511628211,
                 K_PO2=triton.next_power_of_2(max(self.K, 1)), num_warps=1)
 
