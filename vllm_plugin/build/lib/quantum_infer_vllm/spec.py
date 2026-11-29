@@ -307,12 +307,11 @@ class QuantumSpeculator(MTPSpeculator):
                     if (self.measurement_field is not None and drafts.is_cuda
                             and not is_profile):
                         self.measurement_field.ingest(self.measurements, idx, outer_k, self.measurement_margins)
-                        for _ in range(max(1, self.field_rounds)):
-                            self.measurement_field.query(
-                                self.req_states.all_token_ids.gpu,
-                                self.req_states.total_len.gpu,
-                                drafts[:, :outer_k], chain_conf[:, :outer_k],
-                                idx, outer_k)
+                        self.measurement_field.query(
+                            self.req_states.all_token_ids.gpu,
+                            self.req_states.total_len.gpu,
+                            drafts[:, :outer_k], chain_conf[:, :outer_k],
+                            idx, outer_k, rounds=max(1, self.field_rounds))
                     if self.use_jacobi:
                         pos = self.pos_arange.unsqueeze(0)
                         accepted = (num_sampled.long() - 1).clamp_min(0)
@@ -585,11 +584,10 @@ class QuantumSpeculator(MTPSpeculator):
         if field_active:
             # Iterate because field substitutions change deeper context keys. The
             # terminal pass stores keys for the closest available fixed point.
-            for _ in range(max(1, self.field_rounds)):
-                self.measurement_field.query(
-                    self.req_states.all_token_ids.gpu, self.req_states.total_len.gpu,
-                    drafts[:, :outer_k], self.draft_token_confidence_probs[:n, :outer_k],
-                    idx, outer_k)
+            self.measurement_field.query(
+                self.req_states.all_token_ids.gpu, self.req_states.total_len.gpu,
+                drafts[:, :outer_k], self.draft_token_confidence_probs[:n, :outer_k],
+                idx, outer_k, rounds=max(1, self.field_rounds))
         if self.probe_period > 0:
             if TRITON_MEMORY_AVAILABLE and self.draft_token_confidence_probs.is_cuda:
                 quantum_probe_waveform(
@@ -879,12 +877,11 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                         if (self.measurement_field is not None and drafts.is_cuda
                                 and not is_profile):
                             self.measurement_field.ingest(self.measurements, idx, outer_k, self.measurement_margins)
-                            for _ in range(max(1, self.field_rounds)):
-                                self.measurement_field.query(
-                                    self.req_states.all_token_ids.gpu,
-                                    self.req_states.total_len.gpu,
-                                    drafts[:, :outer_k], chain_conf[:, :outer_k],
-                                    idx, outer_k)
+                            self.measurement_field.query(
+                                self.req_states.all_token_ids.gpu,
+                                self.req_states.total_len.gpu,
+                                drafts[:, :outer_k], chain_conf[:, :outer_k],
+                                idx, outer_k, rounds=max(1, self.field_rounds))
                         fused_bypass_memory = False
                         if (self.use_jacobi and self.fused_memory and TRITON_MEMORY_AVAILABLE
                                 and drafts.is_cuda):
@@ -1035,11 +1032,10 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                 ok, jgrid, self.draft_token_confidence_probs[:n, tail])
             self.jacobi_mask[idx, tail] = self.jacobi_mask[idx, tail] | ok
         if field_active:
-            for _ in range(max(1, self.field_rounds)):
-                self.measurement_field.query(
-                    self.req_states.all_token_ids.gpu, self.req_states.total_len.gpu,
-                    drafts[:, :outer_k], self.draft_token_confidence_probs[:n, :outer_k],
-                    idx, outer_k)
+            self.measurement_field.query(
+                self.req_states.all_token_ids.gpu, self.req_states.total_len.gpu,
+                drafts[:, :outer_k], self.draft_token_confidence_probs[:n, :outer_k],
+                idx, outer_k, rounds=max(1, self.field_rounds))
         if self.probe_period > 0:
             if TRITON_MEMORY_AVAILABLE and self.draft_token_confidence_probs.is_cuda:
                 quantum_probe_waveform(

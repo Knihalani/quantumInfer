@@ -29,6 +29,7 @@ try:
         conf_stride,
         keys_stride,
         outer_k,
+        rounds,
         min_conf,
         min_obs,
         prior,
@@ -43,39 +44,41 @@ try:
         cur = tl.load(total_len_ptr + req).to(tl.int64)
         pos = tl.arange(0, K_PO2).to(tl.int64)
         active = pos < outer_k
-        hv = tl.zeros((K_PO2,), tl.int64)
-        # FNV-style rolling hash of up to four context tokens, newest first.
-        for t in tl.static_range(4):
-            src = pos - (t + 1)
-            from_draft = src >= 0
-            hist_index = cur + src
-            dtok = tl.load(drafts_ptr + b * drafts_stride + src,
-                           mask=active & from_draft, other=-1)
-            htok = tl.load(token_ids_ptr + req * token_stride + hist_index,
-                           mask=active & (~from_draft) & (hist_index >= 0), other=-1)
-            tok = tl.where(from_draft, dtok, htok)
-            hv = (hv ^ tok) * HASH_MUL
-        tl.store(keys_ptr + req * keys_stride + pos, hv, mask=active)
+        for round_i in range(0, rounds):
+            hv = tl.zeros((K_PO2,), tl.int64)
+            # FNV-style rolling hash of up to four context tokens, newest first.
+            for t in tl.static_range(4):
+                src = pos - (t + 1)
+                from_draft = src >= 0
+                hist_index = cur + src
+                dtok = tl.load(drafts_ptr + b * drafts_stride + src,
+                               mask=active & from_draft, other=-1)
+                htok = tl.load(token_ids_ptr + req * token_stride + hist_index,
+                               mask=active & (~from_draft) & (hist_index >= 0), other=-1)
+                tok = tl.where(from_draft, dtok, htok)
+                hv = (hv ^ tok) * HASH_MUL
+            tl.store(keys_ptr + req * keys_stride + pos, hv, mask=active)
 
-        bucket = hv & (NUM_BUCKETS - 1)
-        keycode = hv + 1
-        tkey = tl.load(table_key_ptr + bucket, mask=active, other=0)
-        ttok = tl.load(table_token_ptr + bucket, mask=active, other=-1)
-        cnt = tl.load(table_count_ptr + bucket, mask=active, other=0).to(tl.float32)
-        obs = tl.load(table_obs_ptr + bucket, mask=active, other=0).to(tl.float32)
-        msum = tl.load(table_margin_ptr + bucket, mask=active, other=0).to(tl.float32)
-        base = (cnt + prior * prior_alpha) / (obs + prior_alpha)
-        avg_margin = msum / tl.maximum(obs, 1.0)
-        amp = 1.0 / (1.0 + tl.exp(-(avg_margin - 1.5) * 1.5))
-        amp = tl.minimum(tl.maximum(amp, 1e-3), 0.99)
-        fconf = tl.exp((1.0 - margin_weight) * tl.log(tl.maximum(base, 1e-3))
-                       + margin_weight * tl.log(amp))
-        old_conf = tl.load(conf_ptr + b * conf_stride + pos, mask=active, other=0.0)
-        use = (active & (tkey == keycode) & (ttok >= 0) & (obs >= min_obs)
-               & (fconf >= min_conf) & (fconf > old_conf))
-        old_tok = tl.load(drafts_ptr + b * drafts_stride + pos, mask=active, other=-1)
-        tl.store(drafts_ptr + b * drafts_stride + pos, tl.where(use, ttok, old_tok), mask=active)
-        tl.store(conf_ptr + b * conf_stride + pos, tl.where(use, fconf, old_conf), mask=active)
+            bucket = hv & (NUM_BUCKETS - 1)
+            keycode = hv + 1
+            tkey = tl.load(table_key_ptr + bucket, mask=active, other=0)
+            ttok = tl.load(table_token_ptr + bucket, mask=active, other=-1)
+            cnt = tl.load(table_count_ptr + bucket, mask=active, other=0).to(tl.float32)
+            obs = tl.load(table_obs_ptr + bucket, mask=active, other=0).to(tl.float32)
+            msum = tl.load(table_margin_ptr + bucket, mask=active, other=0).to(tl.float32)
+            base = (cnt + prior * prior_alpha) / (obs + prior_alpha)
+            avg_margin = msum / tl.maximum(obs, 1.0)
+            amp = 1.0 / (1.0 + tl.exp(-(avg_margin - 1.5) * 1.5))
+            amp = tl.minimum(tl.maximum(amp, 1e-3), 0.99)
+            fconf = tl.exp((1.0 - margin_weight) * tl.log(tl.maximum(base, 1e-3))
+                           + margin_weight * tl.log(amp))
+            old_conf = tl.load(conf_ptr + b * conf_stride + pos, mask=active, other=0.0)
+            use = (active & (tkey == keycode) & (ttok >= 0) & (obs >= min_obs)
+                   & (fconf >= min_conf) & (fconf > old_conf))
+            old_tok = tl.load(drafts_ptr + b * drafts_stride + pos, mask=active, other=-1)
+            tl.store(drafts_ptr + b * drafts_stride + pos, tl.where(use, ttok, old_tok), mask=active)
+            tl.store(conf_ptr + b * conf_stride + pos, tl.where(use, fconf, old_conf), mask=active)
+            tl.debug_barrier()
 
     @triton.jit
     def _field_ingest_kernel(
@@ -153,7 +156,7 @@ try:
             self.table_obs = torch.zeros((num_buckets,), dtype=torch.int32, device=device)
             self.table_margin = torch.zeros((num_buckets,), dtype=torch.float32, device=device)
 
-        def query(self, token_ids, total_len, drafts, conf, idx_mapping, outer_k):
+        def query(self, token_ids, total_len, drafts, conf, idx_mapping, outer_k, rounds=1):
             n = drafts.shape[0]
             if n == 0:
                 return
@@ -161,7 +164,7 @@ try:
                 token_ids, total_len, drafts, conf, idx_mapping,
                 self.keys, self.table_key, self.table_token, self.table_count, self.table_obs, self.table_margin,
                 token_ids.stride(0), drafts.stride(0), conf.stride(0), self.keys.stride(0),
-                outer_k, float(self.min_conf), float(self.min_obs),
+                outer_k, int(rounds), float(self.min_conf), float(self.min_obs),
                 float(self.prior), float(self.prior_alpha), float(self.margin_weight),
                 NUM_BUCKETS=self.num_buckets, HASH_MUL=1099511628211,
                 K_PO2=triton.next_power_of_2(max(self.K, 1)), num_warps=1)
