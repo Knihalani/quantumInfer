@@ -179,7 +179,10 @@ try:
         live = meas_live | (draft_live & ~use_meas)
         ok = live & (jac >= 0)
         if WRITE_HORIZON:
-            horizon = tl.sum((use_meas & coherent & active).to(tl.int32), axis=0)
+            horizon_live = use_meas & coherent & active
+            if USE_RING and USE_RING_CTX:
+                horizon_live = use_meas & active
+            horizon = tl.sum(horizon_live.to(tl.int32), axis=0)
             tl.store(horizon_ptr + req, horizon)
 
         hit = tl.load(jstats_ptr + pos * 2, mask=active, other=0.0)
