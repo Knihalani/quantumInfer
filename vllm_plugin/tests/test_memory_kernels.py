@@ -210,3 +210,24 @@ def test_probe_waveform_kernel_fires_and_resets():
     assert int(phase[0]) == 0
     assert torch.all(conf[:, :6] == 0.2)
     assert torch.all(conf[:, 6:] == 0.95)
+
+
+def test_probe_waveform_kernel_adapts_period_and_width():
+    from quantum_infer_vllm.memory_kernels import quantum_probe_waveform
+    conf = torch.full((1, 8), 0.2)
+    phase = torch.zeros(1, dtype=torch.int32)
+    idx = torch.zeros(1, dtype=torch.int64)
+
+    ns_jump = torch.full((1,), 6, dtype=torch.int32)
+    quantum_probe_waveform(conf, phase, idx, ns_jump, 8, 6, 2, 0.95, adaptive=True)
+    assert int(phase[0]) == 0
+    assert abs(float(conf[0, 7]) - 0.95) < 1e-6
+    assert abs(float(conf[0, 6]) - 0.2) < 1e-6
+
+    conf2 = torch.full((1, 8), 0.2)
+    phase2 = torch.zeros(1, dtype=torch.int32)
+    ns_reject = torch.ones(1, dtype=torch.int32)
+    for _ in range(5):
+        quantum_probe_waveform(conf2, phase2, idx, ns_reject, 8, 6, 2, 0.95, adaptive=True)
+    assert int(phase2[0]) == 0
+    assert torch.all(conf2[:, 5:] == 0.95)
