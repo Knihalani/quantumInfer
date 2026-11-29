@@ -56,6 +56,14 @@ vllm serve zai-org/GLM-5.3 \
 
 Useful proposer knobs, accepted either as `speculator_options` keys or environment variables: `mtp_len`/`QUANTUM_MTP_LEN` (default 5), `jacobi`/`QUANTUM_JACOBI`, `suffix`/`QUANTUM_SUFFIX`, `measurements`/`QUANTUM_MEAS`, `amplitude`/`QUANTUM_AMPLITUDE` (logit-margin-aware Jacobi confidence), and `mix`/`QUANTUM_MIX` (`tail`, `confidence`, or `stitch`).
 
+Experimental frontier knobs:
+
+- `memory_bypass`/`QUANTUM_MEMORY_BYPASS`: zero-draft memory execution. When the previous step's asynchronously published memory gate says every row has a full, sufficiently confident suffix chain, the proposer skips the MTP draft model entirely and emits a measurement-memory/Jacobi chain. The decision uses stale double-buffered pinned gates to avoid a host/GPU synchronization; a wrong performance prediction only wastes or misses a bypass, never affects output exactness.
+- `memory_stream`/`QUANTUM_MEMORY_STREAM` (default 1): superposed memory drafting. Whole-history suffix scanning runs on a separate CUDA stream concurrently with the MTP draft pass, rather than sitting serially behind it.
+- `vllm_plugin/quantum_infer_vllm/universe.py`: parallel-universe/tree speculation primitives: static branching topology construction, node-budget topology optimization, exact measurement-collapse semantics, and a Triton batched collapse kernel. These are the production integration substrate for branching speculative execution; full tree attention/scheduler integration is still experimental.
+
+These frontier paths are exactness-preserving by construction: branches and prefetched memory only choose what is verified. Every emitted token still comes from the target model's measurement at the committed prefix.
+
 ## Run on Modal
 
 Store the Hugging Face cache in a Modal volume named `qllm-big-vol` mounted at `/vol`, with GLM-5.3 present under HF's standard cache layout. Then:
