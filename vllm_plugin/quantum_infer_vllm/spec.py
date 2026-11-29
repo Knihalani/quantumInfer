@@ -85,6 +85,10 @@ class QuantumSpeculator(MTPSpeculator):
             self._bypass_events = [torch.cuda.Event() for _ in range(2)]
             self._bypass_write_slot = 0
             self._bypass_last_slot = -1
+            # Absorbing zero-draft mode: once a request skips the draft model,
+            # keep it memory-only until completion. This avoids silently using a
+            # draft KV/state trajectory that missed committed catch-up tokens.
+            self._bypass_locked = set()
         self.suffix = SuffixSpeculator(vllm_config, device, req_states) if self.use_suffix else None
         self.memory_stream = None
         self.memory_event = None
@@ -123,6 +127,7 @@ class QuantumSpeculator(MTPSpeculator):
         self.prev_len[req_index] = 0
         if self.memory_bypass:
             self._bypass_gate_gpu[req_index].zero_()
+            self._bypass_locked.discard(int(req_index))
         if self.suffix is not None:
             self.suffix.add_request(req_index)
 
@@ -151,6 +156,11 @@ class QuantumSpeculator(MTPSpeculator):
         pre_sd = None
         memory_async = False
         stale_bypass_ok = False
+        if self.memory_bypass:
+            ids = input_batch.idx_mapping_np[:n]
+            locked_bypass_ok = bool(len(ids) and all(int(x) in self._bypass_locked for x in ids))
+        else:
+            locked_bypass_ok = False
         if self.memory_bypass and self._bypass_last_slot >= 0:
             last_slot = self._bypass_last_slot
             if self._bypass_events[last_slot].query():
@@ -158,6 +168,7 @@ class QuantumSpeculator(MTPSpeculator):
                 gates = self._bypass_gate_cpu[last_slot].numpy()[ids]
                 stale_bypass_ok = bool(np.all((gates[:, 0] > 0.5)
                                               & (gates[:, 1] >= self.bypass_min_survival)))
+        stale_bypass_ok = stale_bypass_ok or locked_bypass_ok
         if (self.memory_bypass and self.suffix is not None and not dummy_run
                 and not is_profile and n <= self.suffix_max_batch):
             pre_sd = self.suffix.propose(
@@ -191,6 +202,7 @@ class QuantumSpeculator(MTPSpeculator):
                 self._bypass_write_slot ^= 1
                 # Batch rows share one draft-model launch, so bypassing is all-or-nothing.
                 if stale_bypass_ok:
+                    self._bypass_locked.update(int(x) for x in input_batch.idx_mapping_np[:n])
                     drafts = pre_sd[:, :outer_k].clone()
                     chain_conf = conf.clone()
                     if self.use_jacobi:
@@ -462,6 +474,7 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
             self._bypass_events = [torch.cuda.Event() for _ in range(2)]
             self._bypass_write_slot = 0
             self._bypass_last_slot = -1
+            self._bypass_locked = set()
         self.measurements = torch.full((self.max_num_reqs, K + 1), -1, dtype=torch.int64, device=device)
         self.jacobi_mask = torch.zeros((self.max_num_reqs, K), dtype=torch.bool, device=device)
         self.jacobi_stats = torch.zeros((K, 2), dtype=torch.float32, device=device)
@@ -479,6 +492,7 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         self.prev_len[req_index] = 0
         if self.memory_bypass:
             self._bypass_gate_gpu[req_index].zero_()
+            self._bypass_locked.discard(int(req_index))
         if self.suffix is not None:
             self.suffix.add_request(req_index)
 
@@ -504,6 +518,10 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         pre_sd = None
         memory_async = False
         stale_bypass_ok = False
+        locked_bypass_ok = False
+        if self.memory_bypass:
+            ids0 = input_batch.idx_mapping_np[:n0]
+            locked_bypass_ok = bool(len(ids0) and all(int(x) in self._bypass_locked for x in ids0))
         if self.memory_bypass and self._bypass_last_slot >= 0:
             last_slot = self._bypass_last_slot
             if self._bypass_events[last_slot].query():
@@ -511,6 +529,7 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                 gates = self._bypass_gate_cpu[last_slot].numpy()[ids]
                 stale_bypass_ok = bool(np.all((gates[:, 0] > 0.5)
                                               & (gates[:, 1] >= self.bypass_min_survival)))
+        stale_bypass_ok = stale_bypass_ok or locked_bypass_ok
         if (self.suffix is not None and not dummy_run and not is_profile
                 and n0 <= self.suffix_max_batch and self.memory_stream is not None
                 and not torch.cuda.is_current_stream_capturing()):
@@ -581,6 +600,7 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                     self._bypass_last_slot = wslot
                     self._bypass_write_slot ^= 1
                     if stale_bypass_ok:
+                        self._bypass_locked.update(int(x) for x in input_batch.idx_mapping_np[:n])
                         drafts = sd[:n, :outer_k].clone()
                         chain_conf = conf.clone()
                         if self.use_jacobi:
