@@ -80,3 +80,22 @@ Interpretation:
 ## Exactness invariant
 
 None of these mechanisms emits a draft token directly. Branches, memory, prefetching, and bypasses only decide which tokens are tested. Every emitted token remains a target-model measurement at its committed prefix within the serving numerical configuration.
+
+## Follow-on low-level hardening and innovation (29 Nov evening)
+
+Implemented and pushed after the initial top-three prototypes:
+
+- Corrected suffix-fusion placement so fusion happens only after draft and suffix chains exist; added source-integrity regression tests.
+- Fused bypass-gate confidence/survival computation into the suffix tail kernel.
+- Fused zero-draft Jacobi/measurement-memory replacement for both quantum and quantumd paths.
+- Fixed Jacobi statistics ordering in zero-draft mode so verification statistics describe the just-collapsed chain rather than the next proposal.
+- Added measurement-probe waveform control (`QUANTUM_PROBE_PERIOD`, `QUANTUM_PROBE_WIDTH`, `QUANTUM_PROBE_CONFIDENCE`) to periodically admit deep measurement probes and attack the dead-tail horizon problem.
+- Integrated the contextual measurement field into zero-draft execution: cross-request target measurements can now propose tokens even when no draft model runs.
+- Added runner-up resonance branch memory: low-margin target measurements can collapse to the runner-up when an independent suffix/draft proposal agrees with it (`QUANTUM_BRANCH_MEMORY=1`).
+- Added a fused Triton top-2/margin measurement-capture kernel, replacing separate argmax/topk/index-copy hot-path operations when branch or amplitude memory is active.
+- Fixed branch-memory epoch isolation: runner-up tokens and margins are cleared with the measurement epoch.
+- Fixed memory publication when the fused tail is empty and memory-stream device references.
+- CPU/Triton-interpreter validation: 13/13 tests pass, including fused memory, suffix confidence/gates, measurement-field behavior, exact CPU simulations, capture top-2 correctness, and fusion-placement integrity.
+- Published NPM `quantuminfer@0.2.3` containing these changes.
+
+These remain implementation/CPU-validated innovations, not new hardware benchmark claims. Real CUDA validation is still blocked by the Modal workspace spend limit.
