@@ -538,19 +538,27 @@ try:
             found_same = tl.zeros((), tl.int64)
             empty_way = tl.zeros((), tl.int64)
             found_empty = tl.zeros((), tl.int64)
+            worst_way = hash_way
+            worst_margin = tl.full((), 1.0e30, tl.float32)
             for way_i in tl.static_range(0, RING_WAYS):
                 windex = ring_base + way_i
                 wflat = req * ring_width + windex
                 wp = tl.load(ring_pos_ptr + wflat)
                 wc = tl.load(ring_ctx_ptr + wflat)
+                wm = tl.load(ring_margins_ptr + wflat)
                 same = (wp == abs_pos) & ((wc == ctx) | (not WRITE_RING_CTX))
                 same_way = tl.where(same, way_i, same_way)
                 found_same = tl.where(same, 1, found_same)
                 first_empty = (wp < 0) & (found_empty == 0)
                 empty_way = tl.where(first_empty, way_i, empty_way)
                 found_empty = tl.where(first_empty, 1, found_empty)
+                weaker = (wp >= 0) & (wm < worst_margin)
+                worst_way = tl.where(weaker, way_i, worst_way)
+                worst_margin = tl.where(weaker, wm, worst_margin)
+            # Evict the least-decisive universe rather than a hash-random one. High-
+            # margin measurements are the most valuable futures to preserve.
             way = tl.where(found_same != 0, same_way,
-                           tl.where(found_empty != 0, empty_way, hash_way))
+                           tl.where(found_empty != 0, empty_way, worst_way))
             ring_index = ring_base + way
             rflat = req * ring_width + ring_index
             tl.store(ring_measurements_ptr + rflat, id1)
