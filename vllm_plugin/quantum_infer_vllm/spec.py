@@ -58,12 +58,17 @@ def _measurement_capture_patch():
                 expanded_idx_mapping = args[5] if len(args) > 5 else kwargs["expanded_idx_mapping"]
                 expanded_local_pos = args[6] if len(args) > 6 else kwargs["expanded_local_pos"]
                 num_steps = args[9] if len(args) > 9 else kwargs["num_speculative_steps"]
+                captured = False
                 if capture_measurement_top2 is not None and target_logits.is_cuda:
-                    capture_measurement_top2(
-                        target_logits, expanded_idx_mapping, expanded_local_pos,
-                        _MEASUREMENTS, _MEASUREMENT_MARGINS, _MEASUREMENT_ALT,
-                        num_steps)
-                else:
+                    try:
+                        capture_measurement_top2(
+                            target_logits, expanded_idx_mapping, expanded_local_pos,
+                            _MEASUREMENTS, _MEASUREMENT_MARGINS, _MEASUREMENT_ALT,
+                            num_steps)
+                        captured = True
+                    except Exception:
+                        captured = False
+                if not captured:
                     vals = target_logits.argmax(dim=-1)
                     flat = (expanded_idx_mapping.long() * (num_steps + 1)
                             + expanded_local_pos.long())
