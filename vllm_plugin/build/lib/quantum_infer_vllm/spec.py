@@ -781,7 +781,23 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                                     self.req_states.total_len.gpu,
                                     drafts[:, :outer_k], chain_conf[:, :outer_k],
                                     idx, outer_k)
-                        if self.use_jacobi:
+                        fused_bypass_memory = False
+                        if (self.use_jacobi and self.fused_memory and TRITON_MEMORY_AVAILABLE
+                                and drafts.is_cuda):
+                            quantum_memory_tail_fused(
+                                drafts[:, :outer_k], chain_conf[:, :outer_k],
+                                self.prev_drafts, self.measurements, self.measurement_margins,
+                                self.req_states.total_len.gpu, self.prev_len, idx,
+                                self.jacobi_stats, self.jacobi_mask,
+                                outer_k=outer_k, tail_start=1,
+                                jacobi_prior=self.jacobi_prior,
+                                prior_alpha=self.jacobi_prior_alpha,
+                                jacobi_ucb=self.jacobi_ucb,
+                                amplitude_weight=self.amplitude_weight,
+                                use_measurements=self.use_measurements,
+                                use_amplitude=self.use_amplitude)
+                            fused_bypass_memory = True
+                        if self.use_jacobi and not fused_bypass_memory:
                             cur = self.req_states.total_len.gpu[idx].long()
                             shift = (cur - self.prev_len[idx]).clamp(0, K - 1)
                             src = self.pos_arange[:outer_k].unsqueeze(0) + shift.unsqueeze(1)
@@ -803,10 +819,11 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                             chain_conf = torch.where(use_jac, jgrid, chain_conf)
                             self.jacobi_mask[idx, :outer_k] = self.jacobi_mask[idx, :outer_k] | use_jac
                         self.draft_token_confidence_probs[:n, :outer_k] = chain_conf
-                        self.prev_drafts[idx, :outer_k] = drafts
-                        self.prev_len[idx] = self.req_states.total_len.gpu[idx].long()
-                        if self.use_measurements:
-                            self.measurements.fill_(-1)
+                        if not fused_bypass_memory:
+                            self.prev_drafts[idx, :outer_k] = drafts
+                            self.prev_len[idx] = self.req_states.total_len.gpu[idx].long()
+                            if self.use_measurements:
+                                self.measurements.fill_(-1)
                         return drafts
             if self.mix_mode == "confidence":
                 mc = self.draft_token_confidence_probs[:n, :outer_k].clamp_min(1e-3)
