@@ -83,6 +83,7 @@ class QuantumSpeculator(MTPSpeculator):
         self.match_prior = torch.tensor([0.20, 0.30, 0.45, 0.55, 0.65, 0.72, 0.82, 0.90, 0.95],
                                         device=device, dtype=torch.float32)
         self.match_prior_alpha = float(os.environ.get("QUANTUM_MATCH_PRIOR_ALPHA", "8"))
+        self.match_prior_scale = float(os.environ.get("QUANTUM_MATCH_PRIOR_SCALE", "1"))
         self.suffix_ucb = float(os.environ.get("QUANTUM_SUFFIX_UCB", "0"))
         self.corpus_prior_scale = float(os.environ.get("QUANTUM_CORPUS_PRIOR_SCALE", "1"))
         self.measurements = torch.full((self.max_num_reqs, K + 1), -1, dtype=torch.int64, device=device)
@@ -141,7 +142,7 @@ class QuantumSpeculator(MTPSpeculator):
                 stats = self.suffix.accept_stats[bucket, :outer_k].float()
                 acc = stats[:, :, 0]
                 obs = stats[:, :, 1]
-                prior = self.match_prior[(bucket % 9).clamp(max=8)].unsqueeze(1)
+                prior = self.match_prior[(bucket % 9).clamp(max=8)].unsqueeze(1) * self.match_prior_scale
                 alpha = self.match_prior_alpha
                 conf = (acc + prior * alpha) / (obs + alpha)
                 valid = self.suffix.num_valid[:n].unsqueeze(1) > self.pos_arange[:outer_k].unsqueeze(0)
@@ -205,7 +206,7 @@ class QuantumSpeculator(MTPSpeculator):
                 stats = self.suffix.accept_stats[bucket, :outer_k].float()
                 acc = stats[:, :, 0]
                 obs = stats[:, :, 1]
-                prior = self.match_prior[(bucket % 9).clamp(max=8)].unsqueeze(1)
+                prior = self.match_prior[(bucket % 9).clamp(max=8)].unsqueeze(1) * self.match_prior_scale
                 if self.corpus_prior_scale != 1.0:
                     is_corpus = (bucket // 9 == 1).float().unsqueeze(1)
                     prior = prior * (1.0 + is_corpus * (self.corpus_prior_scale - 1.0))
@@ -239,8 +240,16 @@ class QuantumSpeculator(MTPSpeculator):
                 # suffix tail is exactly the prefix that suffix continuation followed.
                 matches = (sd[:n, :outer_k] == drafts[:, :outer_k]).long()
                 overlap = torch.cumprod(matches, dim=1).sum(dim=1)
-                can_stitch = (overlap >= self.stitch_min_overlap)[:, None]
                 tail_pos = self.pos_arange[:outer_k].unsqueeze(0) >= overlap.unsqueeze(1)
+                sc0 = self.suffix.draft_token_confidence_probs[:n, :outer_k].clamp_min(1e-3)
+                mc0 = self.draft_token_confidence_probs[:n, :outer_k].clamp_min(1e-3)
+                # Compare only the divergent tails; the shared overlap cancels exactly.
+                # Stitching is therefore cost-aware rather than an unconditional win for
+                # suffix memory on natural text where its continuation is weak.
+                sl = (sc0.log() * tail_pos).sum(dim=1)
+                ml = (mc0.log() * tail_pos).sum(dim=1)
+                can_stitch = ((overlap >= self.stitch_min_overlap)
+                              & (sl > ml + torch.log1p(torch.tensor(self.mix_margin, device=sl.device))))[:, None]
                 use_suffix_tail = can_stitch & tail_pos
                 drafts[:, :outer_k] = torch.where(
                     use_suffix_tail, sd[:n, :outer_k], drafts[:, :outer_k])

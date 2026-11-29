@@ -21,3 +21,17 @@ External production context: [InferenceX GLM-5.3 on B200](https://inferencex.sem
 - Coherent suffix overlap stitching: suffix memory may take over only at the first disagreement, so the stitch never splices tokens conditioned on two different futures.
 - Amplitude-aware Jacobi confidence: target-logit margin modulates trust in fixed-point measurements.
 - Production vLLM entry-point plugin with structured `speculator_options` and exact verifier semantics.
+
+## First focused production results, 8xB300 GLM-5.3
+
+| configuration | code tok/s | chat tok/s | code tokens/pass | chat tokens/pass |
+|---|---:|---:|---:|---:|
+| DSpark8 fixed | 499.9 | 374.8 | 5.35 | 3.86 |
+| suffix8 adaptive | 376.2 | 318.3 | 3.19 | 2.83 |
+| MTP5 adaptive | 486.5 | 318.6 | 5.08 | 3.47 |
+| MTP8 adaptive | 563.2 | 307.0 | 6.40 | 3.67 |
+| quantum2 K12 tail-memory | 448.7 | 379.8 | 6.00 | 4.98 |
+| quantum2 confidence-switch | 226.2 | 195.6 | 2.92 | 2.53 |
+| quantum2 unconditional stitch | 412.8 | 310.8 | 5.54 | 4.06 |
+
+Key finding: quantum measurement memory is the first configuration tested that materially improves natural-chat acceptance, reaching 4.98 verified tokens/pass. Its current weakness is cost calibration, not acceptance quality. Per-position measurements show strong gains at positions 2-6 but positions 7-11 of a K12 chain are almost dead because a long accepted jump shifts them beyond the retrospective measurement horizon. The next optimization is truthful chain trimming/prior calibration rather than more blind depth.
