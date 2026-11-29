@@ -25,6 +25,11 @@ try:
         jstats_ptr,  # [K,2] fp32
         jacobi_mask_ptr,  # [R,K] bool/uint8
         horizon_ptr,  # [R] int32 optional measurement-horizon output
+        ring_measurements_ptr,  # [R,W] persistent absolute-position measurements
+        ring_margins_ptr,  # [R,W]
+        ring_alt_ptr,  # [R,W]
+        ring_pos_ptr,  # [R,W] absolute-position tags
+        ring_width,
         drafts_stride,
         conf_stride,
         prev_stride,
@@ -39,6 +44,7 @@ try:
         amplitude_weight,
         branch_margin,
         USE_MEAS: tl.constexpr,
+        USE_RING: tl.constexpr,
         USE_BRANCH: tl.constexpr,
         USE_COHERENCE: tl.constexpr,
         USE_AMPLITUDE: tl.constexpr,
@@ -68,12 +74,23 @@ try:
         )
         meas_index = tl.minimum(src, K)
         if USE_MEAS:
-            meas = tl.load(
-                measurements_ptr + req * meas_stride + meas_index,
-                mask=valid_meas,
-                other=-1,
-            )
-            use_meas = valid_meas & (meas >= 0)
+            if USE_RING:
+                # Measurements live in an absolute-position ring, so deep probes can
+                # survive several accepted jumps instead of expiring after one epoch.
+                # The tag prevents positions sharing a ring slot from being confused.
+                target_abs = cur + pos - 1
+                ring_index = target_abs % ring_width
+                rbase = req * ring_width + ring_index
+                meas = tl.load(ring_measurements_ptr + rbase, mask=active, other=-1)
+                rtag = tl.load(ring_pos_ptr + rbase, mask=active, other=-1)
+                use_meas = active & (rtag == target_abs) & (meas >= 0)
+            else:
+                meas = tl.load(
+                    measurements_ptr + req * meas_stride + meas_index,
+                    mask=valid_meas,
+                    other=-1,
+                )
+                use_meas = valid_meas & (meas >= 0)
         else:
             meas = tl.zeros_like(old_draft) - 1
             use_meas = valid_meas & (meas >= 0)
@@ -95,16 +112,23 @@ try:
                 bad = cmask & ((ctok < 0) | (ptok < 0) | (ctok != ptok))
                 coherent = coherent & (~bad)
         if USE_BRANCH:
-            alt = tl.load(
-                alt_ptr + req * meas_stride + meas_index,
-                mask=valid_meas,
-                other=-1,
-            )
-            bmarg = tl.load(
-                margins_ptr + req * meas_stride + meas_index,
-                mask=valid_meas,
-                other=0.0,
-            )
+            if USE_RING:
+                target_abs = cur + pos - 1
+                ring_index = target_abs % ring_width
+                rbase = req * ring_width + ring_index
+                alt = tl.load(ring_alt_ptr + rbase, mask=active, other=-1)
+                bmarg = tl.load(ring_margins_ptr + rbase, mask=active, other=0.0)
+            else:
+                alt = tl.load(
+                    alt_ptr + req * meas_stride + meas_index,
+                    mask=valid_meas,
+                    other=-1,
+                )
+                bmarg = tl.load(
+                    margins_ptr + req * meas_stride + meas_index,
+                    mask=valid_meas,
+                    other=0.0,
+                )
             # Near-tie counterfactual measurements are unstable under small context
             # changes. If an independent suffix/draft proposal agrees with the
             # runner-up, use that resonance to collapse the low-margin branch.
@@ -123,11 +147,17 @@ try:
             jconf = jconf + jacobi_ucb / tl.sqrt(obs + 1.0)
             jconf = tl.minimum(jconf, 0.99)
         if USE_AMPLITUDE:
-            marg = tl.load(
-                margins_ptr + req * meas_stride + meas_index,
-                mask=valid_meas,
-                other=0.0,
-            )
+            if USE_RING:
+                target_abs = cur + pos - 1
+                ring_index = target_abs % ring_width
+                rbase = req * ring_width + ring_index
+                marg = tl.load(ring_margins_ptr + rbase, mask=active, other=0.0)
+            else:
+                marg = tl.load(
+                    margins_ptr + req * meas_stride + meas_index,
+                    mask=valid_meas,
+                    other=0.0,
+                )
             amp = 1.0 / (1.0 + tl.exp(-(marg - 1.5) * 1.5))
             amp = tl.minimum(tl.maximum(amp, 1e-3), 0.99)
             jc_safe = tl.maximum(jconf, 1e-3)
@@ -185,6 +215,10 @@ try:
         clear_measurements: bool = True,
         measurement_alt: torch.Tensor | None = None,
         horizon: torch.Tensor | None = None,
+        ring_measurements: torch.Tensor | None = None,
+        ring_margins: torch.Tensor | None = None,
+        ring_alt: torch.Tensor | None = None,
+        ring_pos: torch.Tensor | None = None,
     ) -> None:
         """Fused GPU implementation of the quantum memory tail/update hot path."""
         n = drafts.shape[0]
@@ -196,6 +230,17 @@ try:
         write_horizon = horizon is not None
         if horizon is None:
             horizon = prev_len
+        use_ring = ring_measurements is not None and ring_pos is not None
+        if ring_measurements is None:
+            ring_measurements = measurements
+        if ring_margins is None:
+            ring_margins = margins
+        if ring_alt is None:
+            ring_alt = measurement_alt
+        if ring_pos is None:
+            ring_pos = prev_len
+        ring_width = (ring_measurements.shape[1] if ring_measurements.ndim == 2
+                      else measurements.shape[1])
         _quantum_memory_tail_kernel[(n,)](
             drafts,
             conf,
@@ -209,6 +254,11 @@ try:
             jacobi_stats,
             jacobi_mask,
             horizon,
+            ring_measurements,
+            ring_margins,
+            ring_alt,
+            ring_pos,
+            ring_width,
             drafts.stride(0),
             conf.stride(0),
             prev_drafts.stride(0),
@@ -223,6 +273,7 @@ try:
             float(amplitude_weight),
             float(branch_margin),
             USE_MEAS=use_measurements,
+            USE_RING=use_ring,
             USE_BRANCH=use_branch,
             USE_COHERENCE=use_coherence,
             USE_AMPLITUDE=use_amplitude,
@@ -300,11 +351,17 @@ try:
         measurements_ptr,  # [R,K+1] int64 flattened writes
         margins_ptr,
         alt_ptr,
+        ring_measurements_ptr,
+        ring_margins_ptr,
+        ring_alt_ptr,
+        ring_pos_ptr,
+        ring_width,
         logits_stride,
         num_steps,
         vocab,
         WRITE_MARGINS: tl.constexpr,
         WRITE_ALT: tl.constexpr,
+        WRITE_RING: tl.constexpr,
         NEED_TOP2: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
@@ -355,6 +412,15 @@ try:
             tl.store(margins_ptr + flat, margin)
         if WRITE_ALT:
             tl.store(alt_ptr + flat, id2)
+        if WRITE_RING:
+            margin = best1 - best2
+            margin = tl.minimum(tl.maximum(margin, 0.0), 50.0)
+            ring_index = abs_pos % ring_width
+            rflat = req * ring_width + ring_index
+            tl.store(ring_measurements_ptr + rflat, id1)
+            tl.store(ring_margins_ptr + rflat, margin)
+            tl.store(ring_alt_ptr + rflat, id2)
+            tl.store(ring_pos_ptr + rflat, abs_pos)
 
     def capture_measurement_top2(
         logits: torch.Tensor,
@@ -368,6 +434,10 @@ try:
         alt: torch.Tensor | None,
         num_steps: int,
         block: int = 1024,
+        ring_measurements: torch.Tensor | None = None,
+        ring_margins: torch.Tensor | None = None,
+        ring_alt: torch.Tensor | None = None,
+        ring_pos: torch.Tensor | None = None,
     ) -> None:
         rows = logits.shape[0]
         if rows == 0:
@@ -376,11 +446,25 @@ try:
             margins = measurements
         if alt is None:
             alt = measurements
+        write_ring = ring_measurements is not None and ring_pos is not None
+        if write_ring:
+            if ring_margins is None:
+                ring_margins = ring_measurements.float()
+            if ring_alt is None:
+                ring_alt = ring_measurements
+        else:
+            ring_measurements = measurements
+            ring_margins = margins
+            ring_alt = alt
+            ring_pos = local_pos
+        ring_width = ring_measurements.shape[1]
         _capture_measurement_top2_kernel[(rows,)](
             logits, idx_mapping, local_pos, pos, temperature, seeds,
             measurements, margins, alt,
+            ring_measurements, ring_margins, ring_alt, ring_pos, ring_width,
             logits.stride(0), int(num_steps), int(logits.shape[-1]),
             WRITE_MARGINS=margins is not measurements,
+            WRITE_RING=write_ring,
             WRITE_ALT=alt is not measurements,
             NEED_TOP2=(margins is not measurements) or (alt is not measurements),
             BLOCK=block,

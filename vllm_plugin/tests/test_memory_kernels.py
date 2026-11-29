@@ -378,3 +378,71 @@ def test_stochastic_capture_matches_murmur3_gumbel_reference():
         assert int(meas.view(-1)[flat]) == int(top2.indices[0])
         assert int(alt.view(-1)[flat]) == int(top2.indices[1])
         assert abs(float(marg.view(-1)[flat]) - float(top2.values[0] - top2.values[1])) < 2e-5
+
+
+def test_absolute_measurement_ring_survives_large_shift():
+    from quantum_infer_vllm.memory_kernels import quantum_memory_tail_fused
+    B, R, K, W = 1, 1, 4, 8
+    drafts = torch.full((B, K), 10, dtype=torch.int64)
+    conf = torch.full((B, K), 0.1)
+    prev_drafts = torch.full((R, K), -1, dtype=torch.int64)
+    measurements = torch.full((R, K + 1), -1, dtype=torch.int64)
+    margins = torch.zeros(R, K + 1)
+    total_len = torch.tensor([10], dtype=torch.int64)
+    prev_len = torch.tensor([6], dtype=torch.int64)
+    idx = torch.zeros(B, dtype=torch.int64)
+    stats = torch.zeros(K, 2)
+    stats[:, 0] = 8
+    stats[:, 1] = 10
+    mask = torch.zeros((R, K), dtype=torch.bool)
+    ring_meas = torch.full((R, W), -1, dtype=torch.int64)
+    ring_marg = torch.zeros(R, W)
+    ring_alt = torch.full((R, W), -1, dtype=torch.int64)
+    ring_pos = torch.full((R, W), -1, dtype=torch.int64)
+    target_abs = 10  # input position for chain position 1 at length 10
+    ring_meas[0, target_abs % W] = 77
+    ring_pos[0, target_abs % W] = target_abs
+    quantum_memory_tail_fused(
+        drafts, conf, prev_drafts, measurements, margins, total_len, prev_len,
+        idx, stats, mask, outer_k=K, tail_start=1, jacobi_prior=0.5,
+        prior_alpha=2.0, use_measurements=True,
+        ring_measurements=ring_meas, ring_margins=ring_marg,
+        ring_alt=ring_alt, ring_pos=ring_pos)
+    assert int(drafts[0, 1]) == 77
+    assert bool(mask[0, 1])
+    # Ring memory is persistent: unlike one-epoch chain-local measurements it is
+    # deliberately not cleared after publication.
+    assert int(ring_meas[0, target_abs % W]) == 77
+    assert int(ring_pos[0, target_abs % W]) == target_abs
+
+
+def test_capture_populates_absolute_measurement_ring():
+    from quantum_infer_vllm.memory_kernels import capture_measurement_top2
+    rows, vocab, R, K, W = 2, 37, 1, 2, 8
+    logits = torch.full((rows, vocab), -10.0)
+    logits[0, 9] = 3.0
+    logits[0, 8] = 2.0
+    logits[1, 5] = 4.0
+    logits[1, 4] = 1.0
+    idx = torch.zeros(rows, dtype=torch.int64)
+    local = torch.tensor([0, 1], dtype=torch.int64)
+    absolute = torch.tensor([11, 14], dtype=torch.int64)
+    temp = torch.zeros(1)
+    seeds = torch.zeros(1, dtype=torch.int64)
+    meas = torch.full((R, K + 1), -1, dtype=torch.int64)
+    marg = torch.zeros(R, K + 1)
+    alt = torch.full((R, K + 1), -1, dtype=torch.int64)
+    ring_meas = torch.full((R, W), -1, dtype=torch.int64)
+    ring_marg = torch.zeros(R, W)
+    ring_alt = torch.full((R, W), -1, dtype=torch.int64)
+    ring_pos = torch.full((R, W), -1, dtype=torch.int64)
+    capture_measurement_top2(
+        logits, idx, local, absolute, temp, seeds, meas, marg, alt, K,
+        block=64, ring_measurements=ring_meas, ring_margins=ring_marg,
+        ring_alt=ring_alt, ring_pos=ring_pos)
+    for row, tok, runner, ap in ((0, 9, 8, 11), (1, 5, 4, 14)):
+        slot = ap % W
+        assert int(ring_meas[0, slot]) == tok
+        assert int(ring_alt[0, slot]) == runner
+        assert int(ring_pos[0, slot]) == ap
+        assert float(ring_marg[0, slot]) > 0

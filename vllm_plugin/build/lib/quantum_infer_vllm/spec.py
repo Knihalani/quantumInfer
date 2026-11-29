@@ -29,6 +29,11 @@ except Exception:
 
 
 _MEASUREMENTS = None
+_RING_MEASUREMENTS = None
+_RING_MARGINS = None
+_RING_ALT = None
+_RING_POS = None
+_RING_WIDTH = 1
 _MEASUREMENT_MARGINS = None
 _MEASUREMENT_ALT = None
 
@@ -60,6 +65,17 @@ def _runnerup_resonance(jac_tail, drafts_tail, measurement_alt, measurement_marg
 _ORIGINAL_REJECTION_SAMPLE = None
 
 
+def _measurement_ring_kwargs(obj):
+    if not getattr(obj, "use_measurement_ring", False):
+        return {}
+    return {
+        "ring_measurements": obj.ring_measurements,
+        "ring_margins": obj.ring_margins,
+        "ring_alt": obj.ring_alt,
+        "ring_pos": obj.ring_pos,
+    }
+
+
 def _measurement_capture_patch():
     """Capture target-model measurements at every verified draft position."""
     global _ORIGINAL_REJECTION_SAMPLE
@@ -84,7 +100,11 @@ def _measurement_capture_patch():
                             target_logits, expanded_idx_mapping, expanded_local_pos,
                             absolute_pos, temperature, seeds,
                             _MEASUREMENTS, _MEASUREMENT_MARGINS, _MEASUREMENT_ALT,
-                            num_steps)
+                            num_steps,
+                            ring_measurements=_RING_MEASUREMENTS,
+                            ring_margins=_RING_MARGINS,
+                            ring_alt=_RING_ALT,
+                            ring_pos=_RING_POS)
                         captured = True
                     except Exception:
                         captured = False
@@ -101,6 +121,18 @@ def _measurement_capture_patch():
                         if _MEASUREMENT_ALT is not None:
                             alt = top2.indices[..., 1]
                             _MEASUREMENT_ALT.view(-1).index_copy_(0, flat, alt)
+                    if _RING_MEASUREMENTS is not None and _RING_POS is not None:
+                        ring_index = absolute_pos.long() % _RING_WIDTH
+                        rflat = expanded_idx_mapping.long() * _RING_WIDTH + ring_index
+                        _RING_MEASUREMENTS.view(-1).index_copy_(0, rflat, vals)
+                        _RING_POS.view(-1).index_copy_(0, rflat, absolute_pos.long())
+                        if _RING_MARGINS is not None or _RING_ALT is not None:
+                            top2r = torch.topk(target_logits, 2, dim=-1)
+                            if _RING_MARGINS is not None:
+                                rmarg = (top2r.values[..., 0] - top2r.values[..., 1]).clamp(0.0, 50.0)
+                                _RING_MARGINS.view(-1).index_copy_(0, rflat, rmarg)
+                            if _RING_ALT is not None:
+                                _RING_ALT.view(-1).index_copy_(0, rflat, top2r.indices[..., 1])
             except Exception:
                 pass
         return _ORIGINAL_REJECTION_SAMPLE(target_logits, *args, **kwargs)
@@ -138,6 +170,8 @@ class QuantumSpeculator(MTPSpeculator):
         self.bypass_min_survival = opt("bypass_min_survival", "QUANTUM_BYPASS_MIN_SURVIVAL", 0.25, float)
         self.memory_stream_enabled = opt("memory_stream", "QUANTUM_MEMORY_STREAM", 1, int) != 0
         self.fused_memory = opt("fused_memory", "QUANTUM_FUSED_MEMORY", 1, int) != 0
+        self.use_measurement_ring = opt("measurement_ring", "QUANTUM_MEAS_RING", 1, int) != 0
+        self.measurement_ring_mult = opt("measurement_ring_mult", "QUANTUM_MEAS_RING_MULT", 4, int)
         self.use_measurement_field = opt("measurement_field", "QUANTUM_MEAS_FIELD", 0, int) != 0
         self.field_min_conf = opt("field_min_conf", "QUANTUM_FIELD_MIN_CONF", 0.55, float)
         self.field_rounds = opt("field_rounds", "QUANTUM_FIELD_ROUNDS", 2, int)
@@ -185,6 +219,11 @@ class QuantumSpeculator(MTPSpeculator):
         self.measurements = torch.full((self.max_num_reqs, K + 1), -1, dtype=torch.int64, device=device)
         self.measurement_margins = torch.zeros((self.max_num_reqs, K + 1), dtype=torch.float32, device=device)
         self.measurement_alt = torch.full((self.max_num_reqs, K + 1), -1, dtype=torch.int64, device=device)
+        self.ring_width = max(K + 1, (K + 1) * max(1, self.measurement_ring_mult))
+        self.ring_measurements = torch.full((self.max_num_reqs, self.ring_width), -1, dtype=torch.int64, device=device)
+        self.ring_margins = torch.zeros((self.max_num_reqs, self.ring_width), dtype=torch.float32, device=device)
+        self.ring_alt = torch.full((self.max_num_reqs, self.ring_width), -1, dtype=torch.int64, device=device)
+        self.ring_pos = torch.full((self.max_num_reqs, self.ring_width), -1, dtype=torch.int64, device=device)
         self.measurement_field = None
         if self.use_measurement_field and TRITON_FIELD_AVAILABLE and device.type == "cuda":
             self.measurement_field = ContextMeasurementField(
@@ -196,9 +235,19 @@ class QuantumSpeculator(MTPSpeculator):
         self.jacobi_ucb = float(os.environ.get("QUANTUM_JACOBI_UCB", "0"))
         if self.use_measurements:
             global _MEASUREMENTS, _MEASUREMENT_MARGINS, _MEASUREMENT_ALT
+            global _RING_MEASUREMENTS, _RING_MARGINS, _RING_ALT, _RING_POS, _RING_WIDTH
             _MEASUREMENTS = self.measurements
             _MEASUREMENT_MARGINS = self.measurement_margins if (self.use_amplitude or self.use_branch_memory or self.use_measurement_field) else None
             _MEASUREMENT_ALT = self.measurement_alt if self.use_branch_memory else None
+            if self.use_measurement_ring:
+                _RING_MEASUREMENTS = self.ring_measurements
+                _RING_MARGINS = self.ring_margins
+                _RING_ALT = self.ring_alt
+                _RING_POS = self.ring_pos
+                _RING_WIDTH = self.ring_width
+            else:
+                _RING_MEASUREMENTS = _RING_MARGINS = _RING_ALT = _RING_POS = None
+                _RING_WIDTH = 1
             _measurement_capture_patch()
 
     def add_request(self, req_index: int) -> None:
@@ -207,6 +256,10 @@ class QuantumSpeculator(MTPSpeculator):
         self.prev_len[req_index] = 0
         self.probe_phase[req_index] = 0
         self.memory_horizon[req_index] = 0
+        self.ring_measurements[req_index].fill_(-1)
+        self.ring_margins[req_index].zero_()
+        self.ring_alt[req_index].fill_(-1)
+        self.ring_pos[req_index].fill_(-1)
         if self.memory_bypass:
             self._bypass_gate_gpu[req_index].zero_()
             self._bypass_locked.discard(int(req_index))
@@ -344,7 +397,8 @@ class QuantumSpeculator(MTPSpeculator):
                             use_branch=self.use_branch_memory,
                             use_coherence=self.use_memory_coherence,
                             branch_margin=self.branch_margin,
-                            measurement_alt=self.measurement_alt, horizon=self.memory_horizon)
+                            measurement_alt=self.measurement_alt, horizon=self.memory_horizon,
+                            **_measurement_ring_kwargs(self))
                         fused_bypass_memory = True
                     if self.use_jacobi and not fused_bypass_memory:
                         # A zero-draft step can still use the retrospective fixed-point
@@ -534,7 +588,8 @@ class QuantumSpeculator(MTPSpeculator):
                 use_measurements=self.use_measurements, use_amplitude=self.use_amplitude,
                 use_branch=self.use_branch_memory,
                 use_coherence=self.use_memory_coherence, branch_margin=self.branch_margin,
-                measurement_alt=self.measurement_alt, horizon=self.memory_horizon)
+                measurement_alt=self.measurement_alt, horizon=self.memory_horizon,
+                            **_measurement_ring_kwargs(self))
             fused_memory_applied = True
         if self.use_jacobi and mtp_k < outer_k and not fused_memory_applied:
             cur = self.req_states.total_len.gpu[idx].long()
@@ -697,6 +752,8 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         self.match_prior_scale = float(os.environ.get("QUANTUM_MATCH_PRIOR_SCALE", "1"))
         self.memory_stream_enabled = opt("memory_stream", "QUANTUM_MEMORY_STREAM", 1, int) != 0
         self.fused_memory = opt("fused_memory", "QUANTUM_FUSED_MEMORY", 1, int) != 0
+        self.use_measurement_ring = opt("measurement_ring", "QUANTUM_MEAS_RING", 1, int) != 0
+        self.measurement_ring_mult = opt("measurement_ring_mult", "QUANTUM_MEAS_RING_MULT", 4, int)
         self.use_measurement_field = opt("measurement_field", "QUANTUM_MEAS_FIELD", 0, int) != 0
         self.field_min_conf = opt("field_min_conf", "QUANTUM_FIELD_MIN_CONF", 0.55, float)
         self.field_rounds = opt("field_rounds", "QUANTUM_FIELD_ROUNDS", 2, int)
@@ -725,6 +782,11 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         self.measurements = torch.full((self.max_num_reqs, K + 1), -1, dtype=torch.int64, device=device)
         self.measurement_margins = torch.zeros((self.max_num_reqs, K + 1), dtype=torch.float32, device=device)
         self.measurement_alt = torch.full((self.max_num_reqs, K + 1), -1, dtype=torch.int64, device=device)
+        self.ring_width = max(K + 1, (K + 1) * max(1, self.measurement_ring_mult))
+        self.ring_measurements = torch.full((self.max_num_reqs, self.ring_width), -1, dtype=torch.int64, device=device)
+        self.ring_margins = torch.zeros((self.max_num_reqs, self.ring_width), dtype=torch.float32, device=device)
+        self.ring_alt = torch.full((self.max_num_reqs, self.ring_width), -1, dtype=torch.int64, device=device)
+        self.ring_pos = torch.full((self.max_num_reqs, self.ring_width), -1, dtype=torch.int64, device=device)
         self.measurement_field = None
         if self.use_measurement_field and TRITON_FIELD_AVAILABLE and device.type == "cuda":
             self.measurement_field = ContextMeasurementField(
@@ -735,9 +797,19 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         self.jacobi_prior_alpha = float(os.environ.get("QUANTUM_JACOBI_PRIOR_ALPHA", "8"))
         if self.use_measurements:
             global _MEASUREMENTS, _MEASUREMENT_MARGINS, _MEASUREMENT_ALT
+            global _RING_MEASUREMENTS, _RING_MARGINS, _RING_ALT, _RING_POS, _RING_WIDTH
             _MEASUREMENTS = self.measurements
             _MEASUREMENT_MARGINS = self.measurement_margins if (self.use_branch_memory or self.use_measurement_field) else None
             _MEASUREMENT_ALT = self.measurement_alt if self.use_branch_memory else None
+            if self.use_measurement_ring:
+                _RING_MEASUREMENTS = self.ring_measurements
+                _RING_MARGINS = self.ring_margins
+                _RING_ALT = self.ring_alt
+                _RING_POS = self.ring_pos
+                _RING_WIDTH = self.ring_width
+            else:
+                _RING_MEASUREMENTS = _RING_MARGINS = _RING_ALT = _RING_POS = None
+                _RING_WIDTH = 1
             _measurement_capture_patch()
 
     def add_request(self, req_index: int) -> None:
@@ -746,6 +818,10 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         self.prev_len[req_index] = 0
         self.probe_phase[req_index] = 0
         self.memory_horizon[req_index] = 0
+        self.ring_measurements[req_index].fill_(-1)
+        self.ring_margins[req_index].zero_()
+        self.ring_alt[req_index].fill_(-1)
+        self.ring_pos[req_index].fill_(-1)
         if self.memory_bypass:
             self._bypass_gate_gpu[req_index].zero_()
             self._bypass_locked.discard(int(req_index))
@@ -904,7 +980,8 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                                 use_branch=self.use_branch_memory,
                                 use_coherence=self.use_memory_coherence,
                                 branch_margin=self.branch_margin,
-                                measurement_alt=self.measurement_alt, horizon=self.memory_horizon)
+                                measurement_alt=self.measurement_alt, horizon=self.memory_horizon,
+                            **_measurement_ring_kwargs(self))
                             fused_bypass_memory = True
                         if self.use_jacobi and not fused_bypass_memory:
                             cur = self.req_states.total_len.gpu[idx].long()
@@ -1001,7 +1078,8 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                 use_measurements=self.use_measurements, use_amplitude=False,
                 use_branch=self.use_branch_memory,
                 use_coherence=self.use_memory_coherence, branch_margin=self.branch_margin,
-                measurement_alt=self.measurement_alt, horizon=self.memory_horizon)
+                measurement_alt=self.measurement_alt, horizon=self.memory_horizon,
+                            **_measurement_ring_kwargs(self))
             fused_memory_applied = True
         if self.use_jacobi and dlen < outer_k and not fused_memory_applied:
             cur = self.req_states.total_len.gpu[idx].long()
