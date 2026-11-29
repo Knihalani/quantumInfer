@@ -848,6 +848,13 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                                 jac_meas = torch.gather(self.measurements[idx], 1, src.clamp(max=K))
                                 use_meas = valid_meas & (jac_meas >= 0)
                                 jac = torch.where(use_meas, jac_meas, jac)
+                                if self.use_branch_memory:
+                                    srccl = src.clamp(max=K)
+                                    alt = torch.gather(self.measurement_alt[idx], 1, srccl)
+                                    marg = torch.gather(self.measurement_margins[idx], 1, srccl)
+                                    resonate = (use_meas & (alt >= 0) & (marg < self.branch_margin)
+                                                & (alt == drafts))
+                                    jac = torch.where(resonate, alt, jac)
                                 live = use_meas | (valid_draft & ~use_meas)
                             js = self.jacobi_stats[:outer_k, :]
                             jc = ((js[:, 0] + self.jacobi_prior * self.jacobi_prior_alpha)
