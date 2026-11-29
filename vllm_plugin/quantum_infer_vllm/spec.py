@@ -66,6 +66,25 @@ def _runnerup_resonance(jac_tail, drafts_tail, measurement_alt, measurement_marg
                 & (alt == drafts_tail))
     return torch.where(resonate, alt, jac_tail)
 _ORIGINAL_REJECTION_SAMPLE = None
+_CAPTURE_STREAMS = {}
+_CAPTURE_EVENTS = {}
+
+
+def _measurement_capture_stream(device):
+    key = device.index if device.index is not None else 0
+    if key not in _CAPTURE_STREAMS:
+        _CAPTURE_STREAMS[key] = torch.cuda.Stream(device=device)
+        _CAPTURE_EVENTS[key] = torch.cuda.Event()
+    return _CAPTURE_STREAMS[key], _CAPTURE_EVENTS[key]
+
+
+def _wait_measurement_capture(device):
+    if device.type != "cuda":
+        return
+    key = device.index if device.index is not None else 0
+    event = _CAPTURE_EVENTS.get(key)
+    if event is not None:
+        torch.cuda.current_stream(device).wait_event(event)
 
 
 def _measurement_ring_kwargs(obj):
@@ -104,19 +123,27 @@ def _measurement_capture_patch():
                 captured = False
                 if capture_measurement_top2 is not None and target_logits.is_cuda:
                     try:
-                        capture_measurement_top2(
-                            target_logits, expanded_idx_mapping, expanded_local_pos,
-                            absolute_pos, temperature, seeds,
-                            _MEASUREMENTS, _MEASUREMENT_MARGINS, _MEASUREMENT_ALT,
-                            num_steps,
-                            ring_measurements=_RING_MEASUREMENTS,
-                            ring_margins=_RING_MARGINS,
-                            ring_alt=_RING_ALT,
-                            ring_pos=_RING_POS,
-                            ring_ctx=_RING_CTX,
-                            draft_sampled=draft_sampled,
-                            token_ids=_TOKEN_IDS,
-                            ring_ways=_RING_WAYS)
+                        # Measurement capture is independent of rejection sampling.
+                        # Run it on a side stream so the full-vocabulary scan overlaps
+                        # verification instead of serializing ahead of it.
+                        current = torch.cuda.current_stream(target_logits.device)
+                        capture_stream, capture_event = _measurement_capture_stream(target_logits.device)
+                        capture_stream.wait_stream(current)
+                        with torch.cuda.stream(capture_stream):
+                            capture_measurement_top2(
+                                target_logits, expanded_idx_mapping, expanded_local_pos,
+                                absolute_pos, temperature, seeds,
+                                _MEASUREMENTS, _MEASUREMENT_MARGINS, _MEASUREMENT_ALT,
+                                num_steps,
+                                ring_measurements=_RING_MEASUREMENTS,
+                                ring_margins=_RING_MARGINS,
+                                ring_alt=_RING_ALT,
+                                ring_pos=_RING_POS,
+                                ring_ctx=_RING_CTX,
+                                draft_sampled=draft_sampled,
+                                token_ids=_TOKEN_IDS,
+                                ring_ways=_RING_WAYS)
+                            capture_event.record(capture_stream)
                         captured = True
                     except Exception:
                         captured = False
@@ -308,6 +335,7 @@ class QuantumSpeculator(MTPSpeculator):
                 next_prefill_tokens, temperature, seeds, dp_sync_state=None,
                 dummy_run=False, skip_attn_for_dummy_run=False, mm_inputs=None,
                 is_profile=False, num_speculative_tokens=None):
+        _wait_measurement_capture(self.device)
         outer_k = self.num_speculative_steps if num_speculative_tokens is None else num_speculative_tokens
         mtp_k = min(self.mtp_len, outer_k)
         n = input_batch.num_reqs
@@ -878,6 +906,7 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                 next_prefill_tokens, temperature, seeds, dp_sync_state=None,
                 dummy_run=False, skip_attn_for_dummy_run=False, mm_inputs=None,
                 is_profile=False, num_speculative_tokens=None):
+        _wait_measurement_capture(self.device)
         outer_k = self.num_speculative_steps if num_speculative_tokens is None else num_speculative_tokens
         n0 = input_batch.num_reqs
         pre_sd = None
