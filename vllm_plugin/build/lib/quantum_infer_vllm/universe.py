@@ -85,7 +85,6 @@ def populate_tree_tokens(topology: TreeTopology, candidate_tokens: torch.Tensor)
     if topology.ranks is None:
         raise ValueError("topology does not carry candidate ranks")
     cand = candidate_tokens.long()
-    out = torch.full((topology.num_nodes,), -1, dtype=torch.int64, device=cand.device)
     depths = topology.depths.to(cand.device).long()
     ranks = topology.ranks.to(cand.device).long()
     valid = ((depths >= 1) & (depths <= cand.shape[0])
