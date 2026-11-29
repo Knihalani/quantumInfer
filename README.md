@@ -43,8 +43,9 @@ cd quantumInfer/p27
 `vllm_plugin/` packages the quantumInfer hybrid proposer as a standard vLLM general plugin. It combines MTP, whole-history suffix memory, and Jacobi fixed-point reuse inside vLLM's production runtime (continuous batching, optimized FP8 MoE/MLA kernels, CUDA graphs, OpenAI-compatible serving). The target-side verifier remains exact speculative verification within vLLM's numerical configuration.
 
 ```bash
-pip install vllm==0.34.0
-pip install "git+https://github.com/Knihalani/quantumInfer.git#subdirectory=vllm_plugin"
+# Install vLLM 0.34/nightly first (it is not on the public PyPI index used by pip).
+# Then install the plugin without dependency resolution:
+pip install --no-deps "git+https://github.com/Knihalani/quantumInfer.git#subdirectory=vllm_plugin"
 
 # Offline or serve use: method "quantum" is registered by the installed entry point.
 vllm serve zai-org/GLM-5.3 \
