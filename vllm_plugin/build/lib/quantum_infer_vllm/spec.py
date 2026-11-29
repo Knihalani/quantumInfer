@@ -435,7 +435,7 @@ class QuantumSpeculator(MTPSpeculator):
         if not fused_memory_applied:
             self.prev_drafts[idx, :outer_k] = drafts[:, :outer_k]
             self.prev_len[idx] = self.req_states.total_len.gpu[idx].long()
-        if self.use_measurements:
+        if self.use_measurements and not fused_memory_applied:
             # Measurements belong to one verification epoch. Positions trimmed by
             # adaptive verification must not reappear later as stale fixed-point guesses.
             self.measurements.fill_(-1)
@@ -754,7 +754,7 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         if not fused_memory_applied:
             self.prev_drafts[idx, :outer_k] = drafts[:, :outer_k]
             self.prev_len[idx] = self.req_states.total_len.gpu[idx].long()
-        if self.use_measurements:
+        if self.use_measurements and not fused_memory_applied:
             self.measurements.fill_(-1)
         return drafts
 

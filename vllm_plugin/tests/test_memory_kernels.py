@@ -65,6 +65,8 @@ def run_case(use_meas=True, use_amp=False, ucb=0.0):
                               tail_start=2, jacobi_prior=.55, prior_alpha=8,
                               jacobi_ucb=ucb, use_measurements=use_meas,
                               use_amplitude=use_amp)
+    if use_meas:
+        assert torch.all(meas[idx, :K] == -1)
     got = (drafts[:, :outer], conf[:, :outer], prev[:, :outer], plen, mask)
     expected = (expected[0][:, :outer], expected[1][:, :outer], expected[2][:, :outer], expected[3], expected[4])
     for g, e in zip(got, expected):

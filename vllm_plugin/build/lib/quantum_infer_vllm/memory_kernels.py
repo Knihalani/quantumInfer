@@ -37,6 +37,7 @@ try:
         amplitude_weight,
         USE_MEAS: tl.constexpr,
         USE_AMPLITUDE: tl.constexpr,
+        CLEAR_MEAS: tl.constexpr,
         K_PO2: tl.constexpr,
     ):
         b = tl.program_id(0).to(tl.int64)
@@ -109,6 +110,13 @@ try:
         tl.store(prev_drafts_ptr + req * prev_stride + copy_pos, final_tok,
                  mask=copy_active)
         tl.store(prev_len_ptr + req, cur)
+        if CLEAR_MEAS:
+            clear_active = copy_pos <= K
+            tl.store(measurements_ptr + req * meas_stride + copy_pos,
+                     tl.zeros_like(copy_pos) - 1, mask=clear_active)
+            if USE_AMPLITUDE:
+                tl.store(margins_ptr + req * meas_stride + copy_pos,
+                         tl.zeros((K_PO2,), tl.float32), mask=clear_active)
 
     def quantum_memory_tail_fused(
         drafts: torch.Tensor,
@@ -129,6 +137,7 @@ try:
         amplitude_weight: float = 0.5,
         use_measurements: bool = True,
         use_amplitude: bool = False,
+        clear_measurements: bool = True,
     ) -> None:
         """Fused GPU implementation of the quantum memory tail/update hot path."""
         n = drafts.shape[0]
@@ -160,6 +169,7 @@ try:
             float(amplitude_weight),
             USE_MEAS=use_measurements,
             USE_AMPLITUDE=use_amplitude,
+            CLEAR_MEAS=clear_measurements,
             K_PO2=triton.next_power_of_2(max(K, 1)),
             num_warps=1,
         )
