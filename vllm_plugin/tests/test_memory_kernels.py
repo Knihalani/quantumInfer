@@ -446,3 +446,60 @@ def test_capture_populates_absolute_measurement_ring():
         assert int(ring_alt[0, slot]) == runner
         assert int(ring_pos[0, slot]) == ap
         assert float(ring_marg[0, slot]) > 0
+
+
+def test_ring_context_fingerprint_gates_stale_replay():
+    from quantum_infer_vllm.memory_kernels import capture_measurement_top2, quantum_memory_tail_fused
+    R, K, W, rows, vocab = 1, 4, 8, 2, 37
+    token_ids = torch.zeros((R, 16), dtype=torch.int64)
+    token_ids[0, :5] = torch.tensor([1, 2, 3, 4, 5])
+    # Committed length is 5. Row 0 predicts token position 5 from input position 4;
+    # row 1 predicts position 6 after draft token 20 at position 5.
+    logits = torch.full((rows, vocab), -10.0)
+    logits[:, 30] = 5.0
+    logits[:, 29] = 4.0
+    idx_rows = torch.zeros(rows, dtype=torch.int64)
+    local = torch.tensor([0, 1], dtype=torch.int64)
+    absolute = torch.tensor([4, 5], dtype=torch.int64)
+    temp = torch.zeros(1)
+    seeds = torch.zeros(1, dtype=torch.int64)
+    meas = torch.full((R, K + 1), -1, dtype=torch.int64)
+    marg = torch.zeros(R, K + 1)
+    alt = torch.full((R, K + 1), -1, dtype=torch.int64)
+    ring_meas = torch.full((R, W), -1, dtype=torch.int64)
+    ring_marg = torch.zeros(R, W)
+    ring_alt = torch.full((R, W), -1, dtype=torch.int64)
+    ring_pos = torch.full((R, W), -1, dtype=torch.int64)
+    ring_ctx = torch.full((R, W), -1, dtype=torch.int64)
+    draft_sampled = torch.tensor([5, 20], dtype=torch.int64)
+    capture_measurement_top2(
+        logits, idx_rows, local, absolute, temp, seeds, meas, marg, alt, K,
+        block=64, ring_measurements=ring_meas, ring_margins=ring_marg,
+        ring_alt=ring_alt, ring_pos=ring_pos, ring_ctx=ring_ctx,
+        draft_sampled=draft_sampled, token_ids=token_ids)
+    assert int(ring_pos[0, 5]) == 5
+    assert ring_ctx[0, 5] >= 0
+
+    def run(draft0):
+        drafts = torch.full((1, K), 10, dtype=torch.int64)
+        drafts[0, 0] = draft0
+        conf = torch.full((1, K), 0.1)
+        prev_drafts = torch.full((R, K), -1, dtype=torch.int64)
+        total_len = torch.tensor([5], dtype=torch.int64)
+        prev_len = torch.zeros(R, dtype=torch.int64)
+        idx = torch.zeros(1, dtype=torch.int64)
+        stats = torch.zeros(K, 2)
+        stats[:, 0] = 8
+        stats[:, 1] = 10
+        mask = torch.zeros((R, K), dtype=torch.bool)
+        quantum_memory_tail_fused(
+            drafts, conf, prev_drafts, meas, marg, total_len, prev_len,
+            idx, stats, mask, outer_k=K, tail_start=1, jacobi_prior=0.5,
+            prior_alpha=2.0, use_measurements=True,
+            ring_measurements=ring_meas, ring_margins=ring_marg,
+            ring_alt=ring_alt, ring_pos=ring_pos, ring_ctx=ring_ctx,
+            token_ids=token_ids)
+        return int(drafts[0, 1])
+
+    assert run(20) == 30
+    assert run(21) == 10
