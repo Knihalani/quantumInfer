@@ -215,7 +215,23 @@ class QuantumSpeculator(MTPSpeculator):
                 dp_sync_state=dp_sync_state, dummy_run=dummy_run,
                 skip_attn_for_dummy_run=skip_attn_for_dummy_run, mm_inputs=mm_inputs,
                 is_profile=is_profile, num_speculative_tokens=outer_k)
-            if self.suffix.enable_adaptive_verification:
+            conf = None
+            gate_fused = False
+            if (self.suffix.enable_adaptive_verification and self.fused_memory
+                    and TRITON_MEMORY_AVAILABLE and pre_sd.is_cuda):
+                conf = self.suffix.draft_token_confidence_probs[:n, :outer_k]
+                quantum_suffix_tail_fused(
+                    pre_sd[:, :outer_k], conf, pre_sd[:, :outer_k], conf,
+                    self.suffix.num_valid[:n], self.suffix.last_bucket,
+                    self.suffix.accept_stats, self.match_prior, idx,
+                    self._bypass_gate_gpu,
+                    outer_k=outer_k, tail_start=outer_k,
+                    match_prior_alpha=self.match_prior_alpha,
+                    match_prior_scale=self.match_prior_scale,
+                    corpus_prior_scale=self.corpus_prior_scale,
+                    suffix_ucb=self.suffix_ucb)
+                gate_fused = True
+            if self.suffix.enable_adaptive_verification and not gate_fused:
                 bucket = self.suffix.last_bucket[idx].long().clamp_min(0)
                 stats = self.suffix.accept_stats[bucket, :outer_k].float()
                 acc = stats[:, :, 0]
@@ -228,11 +244,12 @@ class QuantumSpeculator(MTPSpeculator):
                 self.suffix.draft_token_confidence_probs[:n, :outer_k] = conf
                 survival = conf.clamp_min(1e-3).log().sum(dim=1).exp()
                 full = self.suffix.num_valid[:n] >= outer_k
+                self._bypass_gate_gpu[idx, 0] = full.float()
+                self._bypass_gate_gpu[idx, 1] = survival
+            if conf is not None:
                 # Publish this step's gate asynchronously for the next step. The host
                 # never synchronizes on current GPU state; stale gates merely cause a
                 # wasted draft or a missed bypass, never a correctness change.
-                self._bypass_gate_gpu[idx, 0] = full.float()
-                self._bypass_gate_gpu[idx, 1] = survival
                 wslot = self._bypass_write_slot
                 self._bypass_gate_cpu[wslot].copy_(self._bypass_gate_gpu, non_blocking=True)
                 self._bypass_events[wslot].record()
@@ -244,6 +261,32 @@ class QuantumSpeculator(MTPSpeculator):
                     drafts = pre_sd[:, :outer_k].clone()
                     chain_conf = conf.clone()
                     if self.use_jacobi:
+                        pos = self.pos_arange.unsqueeze(0)
+                        accepted = (num_sampled.long() - 1).clamp_min(0)
+                        verified = accepted + num_rejected.long()
+                        observed = ((pos <= accepted.unsqueeze(1)) & (pos < verified.unsqueeze(1))
+                                    & self.jacobi_mask[idx])
+                        hit = observed & (pos < accepted.unsqueeze(1))
+                        self.jacobi_stats[:, 0] += hit.sum(dim=0).float()
+                        self.jacobi_stats[:, 1] += observed.sum(dim=0).float()
+                        self.jacobi_mask[idx, :] = False
+                    fused_bypass_memory = False
+                    if (self.use_jacobi and self.fused_memory and TRITON_MEMORY_AVAILABLE
+                            and drafts.is_cuda):
+                        quantum_memory_tail_fused(
+                            drafts[:, :outer_k], chain_conf[:, :outer_k],
+                            self.prev_drafts, self.measurements, self.measurement_margins,
+                            self.req_states.total_len.gpu, self.prev_len, idx,
+                            self.jacobi_stats, self.jacobi_mask,
+                            outer_k=outer_k, tail_start=1,
+                            jacobi_prior=self.jacobi_prior,
+                            prior_alpha=self.jacobi_prior_alpha,
+                            jacobi_ucb=self.jacobi_ucb,
+                            amplitude_weight=self.amplitude_weight,
+                            use_measurements=self.use_measurements,
+                            use_amplitude=self.use_amplitude)
+                        fused_bypass_memory = True
+                    if self.use_jacobi and not fused_bypass_memory:
                         # A zero-draft step can still use the retrospective fixed-point
                         # field. Unlike the MTP hybrid path there is no protected model
                         # prefix, so memory may replace any position where its posterior
@@ -269,22 +312,14 @@ class QuantumSpeculator(MTPSpeculator):
                         chain_conf = torch.where(use_jac, jgrid, chain_conf)
                         self.jacobi_mask[idx, :outer_k] = self.jacobi_mask[idx, :outer_k] | use_jac
                     self.draft_token_confidence_probs[:n, :outer_k] = chain_conf
-                    if self.use_jacobi:
-                        pos = self.pos_arange.unsqueeze(0)
-                        accepted = (num_sampled.long() - 1).clamp_min(0)
-                        verified = accepted + num_rejected.long()
-                        observed = ((pos <= accepted.unsqueeze(1)) & (pos < verified.unsqueeze(1))
-                                    & self.jacobi_mask[idx])
-                        hit = observed & (pos < accepted.unsqueeze(1))
-                        self.jacobi_stats[:, 0] += hit.sum(dim=0).float()
-                        self.jacobi_stats[:, 1] += observed.sum(dim=0).float()
-                        self.jacobi_mask[idx, :] = False
-                    self.prev_drafts[idx, :outer_k] = drafts
-                    self.prev_len[idx] = self.req_states.total_len.gpu[idx].long()
-                    if self.use_measurements:
-                        self.measurements.fill_(-1)
-                        if self.use_amplitude:
-                            self.measurement_margins.zero_()
+                    if not fused_bypass_memory:
+                        self.prev_drafts[idx, :outer_k] = drafts
+                    if not fused_bypass_memory:
+                        self.prev_len[idx] = self.req_states.total_len.gpu[idx].long()
+                        if self.use_measurements:
+                            self.measurements.fill_(-1)
+                            if self.use_amplitude:
+                                self.measurement_margins.zero_()
                     return drafts
         if (self.suffix is not None and not self.memory_bypass and not dummy_run
                 and not is_profile and n <= self.suffix_max_batch
