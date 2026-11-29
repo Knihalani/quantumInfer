@@ -73,12 +73,16 @@ def _measurement_capture_patch():
             try:
                 expanded_idx_mapping = args[5] if len(args) > 5 else kwargs["expanded_idx_mapping"]
                 expanded_local_pos = args[6] if len(args) > 6 else kwargs["expanded_local_pos"]
+                absolute_pos = args[3] if len(args) > 3 else kwargs["pos"]
+                temperature = args[7] if len(args) > 7 else kwargs["temperature"]
+                seeds = args[8] if len(args) > 8 else kwargs["seed"]
                 num_steps = args[9] if len(args) > 9 else kwargs["num_speculative_steps"]
                 captured = False
                 if capture_measurement_top2 is not None and target_logits.is_cuda:
                     try:
                         capture_measurement_top2(
                             target_logits, expanded_idx_mapping, expanded_local_pos,
+                            absolute_pos, temperature, seeds,
                             _MEASUREMENTS, _MEASUREMENT_MARGINS, _MEASUREMENT_ALT,
                             num_steps)
                         captured = True

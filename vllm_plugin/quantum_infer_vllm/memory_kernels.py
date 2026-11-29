@@ -233,11 +233,70 @@ try:
         )
 
 
+
+    @triton.jit
+    def _q_murmur3_rotl32(value, shift: tl.constexpr):
+        return (value << shift) | (value >> (32 - shift))
+
+    @triton.jit
+    def _q_murmur3_mix(h, key):
+        key *= 0xCC9E2D51
+        key = _q_murmur3_rotl32(key, 15)
+        key *= 0x1B873593
+        h ^= key
+        h = _q_murmur3_rotl32(h, 13)
+        return h * 5 + 0xE6546B64
+
+    @triton.jit
+    def _q_murmur3_fmix32(h):
+        h ^= h >> 16
+        h *= 0x85EBCA6B
+        h ^= h >> 13
+        h *= 0xC2B2AE35
+        return h ^ (h >> 16)
+
+    @triton.jit
+    def _q_murmur3_hash32(seed, pos, offset, domain: tl.constexpr = 0):
+        seed = seed.to(tl.int64)
+        pos = pos.to(tl.int64)
+        offset = offset.to(tl.uint32)
+        h = (seed ^ seed).to(tl.uint32)
+        h ^= domain
+        h = _q_murmur3_mix(h, (seed & 0xFFFFFFFF).to(tl.uint32))
+        h = _q_murmur3_mix(h, ((seed >> 32) & 0xFFFFFFFF).to(tl.uint32))
+        h = _q_murmur3_mix(h, (pos & 0xFFFFFFFF).to(tl.uint32))
+        h = _q_murmur3_mix(h, offset)
+        return _q_murmur3_fmix32(h ^ 16)
+
+    @triton.jit
+    def _q_murmur3_uniform32(seed, pos, offset):
+        random32 = _q_murmur3_hash32(seed, pos, offset)
+        hi16 = (random32 >> 16).to(tl.int32)
+        lo16 = (random32 & 0xFFFF).to(tl.int32)
+        return (hi16.to(tl.float32) * 1.52587890625e-05
+                + (lo16.to(tl.float32) + 0.5) * 2.3283064365386963e-10)
+
+    @triton.jit
+    def _q_log1p_neg_stable(value):
+        polynomial = 1.0 / 8.0
+        polynomial = 1.0 / 7.0 + value * polynomial
+        polynomial = 1.0 / 6.0 + value * polynomial
+        polynomial = 1.0 / 5.0 + value * polynomial
+        polynomial = 1.0 / 4.0 + value * polynomial
+        polynomial = 1.0 / 3.0 + value * polynomial
+        polynomial = 1.0 / 2.0 + value * polynomial
+        polynomial = 1.0 + value * polynomial
+        small = -value * polynomial
+        return tl.where(value < 0.25, small, tl.log(1.0 - value))
+
     @triton.jit
     def _capture_measurement_top2_kernel(
         logits_ptr,  # [rows,V]
         idx_mapping_ptr,  # [rows]
         local_pos_ptr,  # [rows]
+        pos_ptr,  # [rows] absolute sequence positions
+        temperature_ptr,  # [R]
+        seed_ptr,  # [R]
         measurements_ptr,  # [R,K+1] int64 flattened writes
         margins_ptr,
         alt_ptr,
@@ -252,6 +311,9 @@ try:
         row = tl.program_id(0).to(tl.int64)
         req = tl.load(idx_mapping_ptr + row).to(tl.int64)
         pos = tl.load(local_pos_ptr + row).to(tl.int64)
+        abs_pos = tl.load(pos_ptr + row).to(tl.int64)
+        temp = tl.load(temperature_ptr + req).to(tl.float32)
+        seed = tl.load(seed_ptr + req).to(tl.int64)
         best1 = tl.full((), -3.4e38, tl.float32)
         best2 = tl.full((), -3.4e38, tl.float32)
         id1 = tl.full((), -1, tl.int64)
@@ -261,6 +323,10 @@ try:
             offs = start + offs0
             x = tl.load(logits_ptr + row * logits_stride + offs,
                         mask=offs < vocab, other=-3.4e38).to(tl.float32)
+            if temp != 0.0:
+                u = _q_murmur3_uniform32(seed, abs_pos, offs)
+                gumbel_noise = -tl.log(-_q_log1p_neg_stable(u))
+                x = tl.where(offs < vocab, x + gumbel_noise, -3.4e38)
             bm1 = tl.max(x, axis=0)
             bi1 = start + tl.argmax(x, axis=0).to(tl.int64)
             take_new = bm1 > best1
@@ -294,6 +360,9 @@ try:
         logits: torch.Tensor,
         idx_mapping: torch.Tensor,
         local_pos: torch.Tensor,
+        pos: torch.Tensor,
+        temperature: torch.Tensor,
+        seeds: torch.Tensor,
         measurements: torch.Tensor,
         margins: torch.Tensor | None,
         alt: torch.Tensor | None,
@@ -308,7 +377,8 @@ try:
         if alt is None:
             alt = measurements
         _capture_measurement_top2_kernel[(rows,)](
-            logits, idx_mapping, local_pos, measurements, margins, alt,
+            logits, idx_mapping, local_pos, pos, temperature, seeds,
+            measurements, margins, alt,
             logits.stride(0), int(num_steps), int(logits.shape[-1]),
             WRITE_MARGINS=margins is not measurements,
             WRITE_ALT=alt is not measurements,

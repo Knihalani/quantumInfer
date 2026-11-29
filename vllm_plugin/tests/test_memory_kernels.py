@@ -175,7 +175,7 @@ def test_capture_measurement_top2_kernel_matches_torch():
     meas = torch.full((R, K + 1), -1, dtype=torch.int64)
     marg = torch.zeros(R, K + 1)
     alt = torch.full((R, K + 1), -1, dtype=torch.int64)
-    capture_measurement_top2(logits, idx, pos, meas, marg, alt, K, block=64)
+    capture_measurement_top2(logits, idx, pos, pos, torch.zeros(3), torch.zeros(3, dtype=torch.int64), meas, marg, alt, K, block=64)
     top2 = torch.topk(logits, 2, dim=-1)
     flat = idx * (K + 1) + pos
     assert torch.equal(meas.view(-1)[flat], top2.indices[:, 0])
@@ -191,7 +191,7 @@ def test_capture_measurement_argmax_only_mode():
     idx = torch.tensor([0, 1, 1, 0], dtype=torch.int64)
     pos = torch.tensor([0, 2, 4, 3], dtype=torch.int64)
     meas = torch.full((R, K + 1), -1, dtype=torch.int64)
-    capture_measurement_top2(logits, idx, pos, meas, None, None, K, block=64)
+    capture_measurement_top2(logits, idx, pos, pos, torch.zeros(2), torch.zeros(2, dtype=torch.int64), meas, None, None, K, block=64)
     flat = idx * (K + 1) + pos
     assert torch.equal(meas.view(-1)[flat], logits.argmax(dim=-1))
 
@@ -271,7 +271,7 @@ def test_capture_top2_boundary_vocab_and_ties():
     meas = torch.full((R, K + 1), -1, dtype=torch.int64)
     marg = torch.zeros(R, K + 1)
     alt = torch.full((R, K + 1), -1, dtype=torch.int64)
-    capture_measurement_top2(logits, idx, pos, meas, marg, alt, K, block=64)
+    capture_measurement_top2(logits, idx, pos, pos, torch.zeros(3), torch.zeros(3, dtype=torch.int64), meas, marg, alt, K, block=64)
     assert int(meas[0, 0]) == 5
     assert int(alt[0, 0]) == 9
     assert abs(float(marg[0, 0]) - 1.0) < 1e-6
@@ -311,3 +311,70 @@ def test_memory_horizon_density_modulates_probe_waveform():
     # Dense horizon extends the effective period, so the first step does not fire.
     assert int(phase[0]) == 1
     assert torch.all(probe_conf == 0.2)
+
+
+def test_stochastic_capture_matches_murmur3_gumbel_reference():
+    from quantum_infer_vllm.memory_kernels import capture_measurement_top2
+    import numpy as np
+
+    def rotl(v, r):
+        return ((v << np.uint32(r)) | (v >> np.uint32(32 - r))).astype(np.uint32)
+
+    def mix(h, key):
+        key = (key * np.uint32(0xCC9E2D51)).astype(np.uint32)
+        key = rotl(key, 15)
+        key = (key * np.uint32(0x1B873593)).astype(np.uint32)
+        h = (h ^ key).astype(np.uint32)
+        h = rotl(h, 13)
+        return (h * np.uint32(5) + np.uint32(0xE6546B64)).astype(np.uint32)
+
+    def fmix(h):
+        h = (h ^ (h >> np.uint32(16))).astype(np.uint32)
+        h = (h * np.uint32(0x85EBCA6B)).astype(np.uint32)
+        h = (h ^ (h >> np.uint32(13))).astype(np.uint32)
+        h = (h * np.uint32(0xC2B2AE35)).astype(np.uint32)
+        return (h ^ (h >> np.uint32(16))).astype(np.uint32)
+
+    def uniform(seed, pos, offset):
+        h = np.uint32(0)
+        h = mix(h, np.uint32(seed & 0xFFFFFFFF))
+        h = mix(h, np.uint32((seed >> 32) & 0xFFFFFFFF))
+        h = mix(h, np.uint32(pos & 0xFFFFFFFF))
+        h = mix(h, np.uint32(offset))
+        r = fmix((h ^ np.uint32(16)).astype(np.uint32))
+        hi = float(np.uint16(r >> np.uint32(16))) * 1.52587890625e-05
+        lo = (float(np.uint16(r & np.uint32(0xFFFF))) + 0.5) * 2.3283064365386963e-10
+        return hi + lo
+
+    def log1p_neg(u):
+        if u < 0.25:
+            poly = 1.0 / 8.0
+            for den in (7, 6, 5, 4, 3, 2, 1):
+                poly = 1.0 / den + u * poly
+            return -u * poly
+        return float(np.log(1.0 - u))
+
+    rows, vocab, R, K = 2, 97, 1, 2
+    torch.manual_seed(9)
+    logits = torch.randn(rows, vocab)
+    idx = torch.zeros(rows, dtype=torch.int64)
+    local = torch.tensor([0, 1], dtype=torch.int64)
+    absolute = torch.tensor([17, 18], dtype=torch.int64)
+    temp = torch.ones(1)
+    seeds = torch.tensor([123456789], dtype=torch.int64)
+    meas = torch.full((R, K + 1), -1, dtype=torch.int64)
+    marg = torch.zeros(R, K + 1)
+    alt = torch.full((R, K + 1), -1, dtype=torch.int64)
+    capture_measurement_top2(logits, idx, local, absolute, temp, seeds,
+                             meas, marg, alt, K, block=64)
+    for row in range(rows):
+        noise = []
+        for token in range(vocab):
+            u = uniform(int(seeds[0]), int(absolute[row]), token)
+            noise.append(-float(np.log(-log1p_neg(u))))
+        noised = logits[row] + torch.tensor(noise, dtype=torch.float32)
+        top2 = torch.topk(noised, 2)
+        flat = int(local[row])
+        assert int(meas.view(-1)[flat]) == int(top2.indices[0])
+        assert int(alt.view(-1)[flat]) == int(top2.indices[1])
+        assert abs(float(marg.view(-1)[flat]) - float(top2.values[0] - top2.values[1])) < 2e-5
