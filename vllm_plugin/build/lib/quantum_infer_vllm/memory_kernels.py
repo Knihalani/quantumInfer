@@ -133,9 +133,12 @@ try:
             clear_active = copy_pos <= K
             tl.store(measurements_ptr + req * meas_stride + copy_pos,
                      tl.zeros_like(copy_pos) - 1, mask=clear_active)
-            if USE_AMPLITUDE:
+            if USE_AMPLITUDE or USE_BRANCH:
                 tl.store(margins_ptr + req * meas_stride + copy_pos,
                          tl.zeros((K_PO2,), tl.float32), mask=clear_active)
+            if USE_BRANCH:
+                tl.store(alt_ptr + req * meas_stride + copy_pos,
+                         tl.zeros_like(copy_pos) - 1, mask=clear_active)
 
     def quantum_memory_tail_fused(
         drafts: torch.Tensor,
@@ -164,7 +167,7 @@ try:
         """Fused GPU implementation of the quantum memory tail/update hot path."""
         n = drafts.shape[0]
         K = prev_drafts.shape[1]
-        if n == 0 or tail_start >= outer_k:
+        if n == 0:
             return
         if measurement_alt is None:
             measurement_alt = measurements

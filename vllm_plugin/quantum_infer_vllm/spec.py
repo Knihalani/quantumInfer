@@ -349,8 +349,10 @@ class QuantumSpeculator(MTPSpeculator):
                         self.prev_len[idx] = self.req_states.total_len.gpu[idx].long()
                         if self.use_measurements:
                             self.measurements.fill_(-1)
-                            if self.use_amplitude:
+                            if self.use_amplitude or self.use_branch_memory:
                                 self.measurement_margins.zero_()
+                            if self.use_branch_memory:
+                                self.measurement_alt.fill_(-1)
                     return drafts
         if (self.suffix is not None and not self.memory_bypass and not dummy_run
                 and not is_profile and n <= self.suffix_max_batch
@@ -561,8 +563,10 @@ class QuantumSpeculator(MTPSpeculator):
             # Measurements belong to one verification epoch. Positions trimmed by
             # adaptive verification must not reappear later as stale fixed-point guesses.
             self.measurements.fill_(-1)
-            if self.use_amplitude:
+            if self.use_amplitude or self.use_branch_memory:
                 self.measurement_margins.zero_()
+            if self.use_branch_memory:
+                self.measurement_alt.fill_(-1)
         return drafts
 
 
@@ -859,6 +863,9 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                             self.prev_len[idx] = self.req_states.total_len.gpu[idx].long()
                             if self.use_measurements:
                                 self.measurements.fill_(-1)
+                            if self.use_branch_memory:
+                                self.measurement_margins.zero_()
+                                self.measurement_alt.fill_(-1)
                         return drafts
             if self.mix_mode == "confidence":
                 mc = self.draft_token_confidence_probs[:n, :outer_k].clamp_min(1e-3)
@@ -954,6 +961,9 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
             self.prev_len[idx] = self.req_states.total_len.gpu[idx].long()
         if self.use_measurements and not fused_memory_applied:
             self.measurements.fill_(-1)
+            if self.use_branch_memory:
+                self.measurement_margins.zero_()
+                self.measurement_alt.fill_(-1)
         return drafts
 
 
