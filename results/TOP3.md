@@ -1,0 +1,75 @@
+# Top-three frontier execution status — 2026-11-29
+
+This note covers the direct execution of the three highest-ceiling inference ideas. GPU validation is still blocked by Modal workspace `ac-I1QAEvG8Z6CWP1VhldNpGi` exceeding its spend limit; everything below that can be validated locally has been validated locally.
+
+## 1. Parallel-universe speculative execution
+
+Implemented in `vllm_plugin/quantum_infer_vllm/universe.py`:
+
+- static branching-tree topology construction (`branching_topology`);
+- ranked candidate placement (`populate_tree_tokens`);
+- absolute tree positions and ancestor-only attention masks (`tree_positions`, `ancestor_mask`, `root_paths`);
+- exact measurement-collapse semantics (`collapse_measurements`);
+- batched Triton collapse kernel scaffold (`collapse_measurements_triton`);
+- node-budget topology optimization (`optimize_branching_topology`);
+- online ranked-coverage estimation (`UniverseCoverageEstimator`).
+
+Validation: 7 CPU tests pass in `vllm_plugin/tests/test_universe.py`. The tests prove that if one root universe is wrong and another is correct, collapse follows the correct universe and emits exactly the target measurement stream plus the correct bonus token.
+
+Integration boundary: vLLM 0.34 currently verifies linear chains only. Full production parallel universes require tree attention metadata/masks plus scheduler/model-runner support for shared-prefix branch rows. The implemented module is the exact planner/collapse substrate for that integration; it does not pretend that linear-chain vLLM already has tree attention.
+
+## 2. Zero-draft measurement-memory bypass
+
+Implemented in both `quantum` and experimental `quantumd` paths in `vllm_plugin/quantum_infer_vllm/spec.py`:
+
+- double-buffered pinned CPU gates published asynchronously from GPU confidence state;
+- no `.item()` or host synchronization on current GPU results;
+- all-or-nothing batch bypass because rows share one draft-model launch;
+- bypass chains combine suffix memory with retrospective measurement/Jacobi memory;
+- Jacobi memory can replace any suffix position when its posterior confidence is higher;
+- absorbing memory-universe semantics: once a request enters bypass, it remains memory-only until completion.
+
+The absorbing rule is deliberate. Skipping an MTP/DSpark draft step also skips draft-state/KV catch-up for committed tokens. Re-entering the draft model later could use a stale draft-state trajectory. Output exactness would still be protected by target verification, but draft quality would be corrupted. The absorbing design makes the experiment a true zero-draft universe rather than a partial and silently degraded acceleration.
+
+## 3. Superposed verify/draft pipeline execution
+
+Implemented the production-feasible portion without forked vLLM core changes:
+
+- suffix/measurement-memory scan runs on a separate CUDA stream;
+- the memory stream waits on already-queued target/postprocess work, then executes concurrently with MTP/DSpark drafting;
+- the main stream joins the memory stream only before chain mixing;
+- implemented in both `quantum` and `quantumd`;
+- `memory_stream`/`QUANTUM_MEMORY_STREAM` controls it, default enabled.
+
+True target-overlapped drafting is architecturally impossible in the unmodified vLLM speculator contract: target-dependent draft prefill consumes the current target hidden states, so it cannot correctly begin before those hidden states exist. The side-stream implementation overlaps every memory proposal component that is independent of draft activations. Deeper overlap requires a vLLM-core pipeline split or speculative/dirty draft-state catch-up design.
+
+## Validation performed locally
+
+- `python3 -m py_compile` passes for the production plugin and benchmark-copy speculator.
+- `pytest vllm_plugin/tests/test_universe.py`: 7 passed.
+- No GPU benchmark has run after these changes because Modal spend remains blocked.
+
+## Armed GPU comparison
+
+When the spend limit is raised, the first matrix should be:
+
+```bash
+cd research/quantum-llm/gpu/exp_p27_scale
+P27_GPU=B300:8 modal run modal_comp.py::matrix \
+  --specs quantum2:12,quantum2ms0:12,quantum2mb:12,quantumd:12,quantumdms0:12,quantumdmb:12,dsparka:8,mtpa:8 \
+  --plan '{"single":["code","chat"],"reps":1}' \
+  --opts '{"max_len":4096,"max_seqs":8}' \
+  --tag top3
+```
+
+Interpretation:
+
+- `quantum2` vs `quantum2ms0`: side-stream memory/draft overlap effect.
+- `quantum2mb`: zero-draft MTP bypass.
+- `quantumd` vs `quantumdms0`: overlap effect in the DSpark hybrid.
+- `quantumdmb`: zero-draft DSpark bypass.
+- `dsparka` and `mtpa`: strongest known vLLM-runtime controls.
+
+## Exactness invariant
+
+None of these mechanisms emits a draft token directly. Branches, memory, prefetching, and bypasses only decide which tokens are tested. Every emitted token remains a target-model measurement at its committed prefix within the serving numerical configuration.
