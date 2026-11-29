@@ -99,3 +99,11 @@ Implemented and pushed after the initial top-three prototypes:
 - Published NPM `quantuminfer@0.2.3` containing these changes.
 
 These remain implementation/CPU-validated innovations, not new hardware benchmark claims. Real CUDA validation is still blocked by the Modal workspace spend limit.
+
+## Persistent parallel-universe measurement rings — 29 Nov post-release
+
+Added a production-fused absolute-position measurement ring. Unlike the original one-epoch chain-local memory, ring entries survive multiple accepted jumps, so probe waveforms can measure deep futures before the committed stream reaches them. Each entry carries the exact two-token causal context that produced it; replay selects only matching contexts, and a reversion-only causal cascade removes downstream measurements invalidated by upstream branch collapse.
+
+The ring is associative: four parallel causal universes per absolute position by default, with same-universe replacement, empty-way insertion, and hash eviction. CPU/Triton-interpreter tests cover absolute-position survival, stochastic seeded capture, causal-context gating, cascade reversion, and parallel-universe selection. Full suite: 32/32 passing. This is exactness-preserving because all replayed tokens remain proposals verified by the target model.
+
+Also corrected measurement capture for nonzero temperature: it now reproduces vLLM's seeded Murmur3/Gumbel measurement stream rather than incorrectly storing deterministic argmax measurements, and enlarged the fused capture scan block to 8192 vocabulary lanes.
