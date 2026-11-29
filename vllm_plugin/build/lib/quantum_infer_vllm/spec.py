@@ -99,6 +99,9 @@ class QuantumSpeculator(MTPSpeculator):
         self.field_min_conf = opt("field_min_conf", "QUANTUM_FIELD_MIN_CONF", 0.55, float)
         self.field_rounds = opt("field_rounds", "QUANTUM_FIELD_ROUNDS", 2, int)
         self.use_branch_memory = opt("branch_memory", "QUANTUM_BRANCH_MEMORY", 0, int) != 0
+        self.probe_period = opt("probe_period", "QUANTUM_PROBE_PERIOD", 0, int)
+        self.probe_width = opt("probe_width", "QUANTUM_PROBE_WIDTH", 2, int)
+        self.probe_confidence = opt("probe_confidence", "QUANTUM_PROBE_CONFIDENCE", 0.95, float)
         if self.memory_bypass:
             # Double-buffered pinned CPU gates let the host use last step's eligibility
             # without synchronizing on the current step's GPU confidence computation.
@@ -124,6 +127,7 @@ class QuantumSpeculator(MTPSpeculator):
         self.prev_drafts = torch.full((self.max_num_reqs, K), -1, dtype=torch.int64, device=device)
         self.prev_len = torch.zeros(self.max_num_reqs, dtype=torch.int64, device=device)
         self.pos_arange = torch.arange(K, device=device)
+        self.probe_phase = torch.zeros(self.max_num_reqs, dtype=torch.int32, device=device)
         # Empirical-Bayes prior by exact suffix-match length bucket.
         self.match_prior = torch.tensor([0.20, 0.30, 0.45, 0.55, 0.65, 0.72, 0.82, 0.90, 0.95],
                                         device=device, dtype=torch.float32)
@@ -154,6 +158,7 @@ class QuantumSpeculator(MTPSpeculator):
         super().add_request(req_index)
         self.prev_drafts[req_index].fill_(-1)
         self.prev_len[req_index] = 0
+        self.probe_phase[req_index] = 0
         if self.memory_bypass:
             self._bypass_gate_gpu[req_index].zero_()
             self._bypass_locked.discard(int(req_index))
@@ -468,6 +473,14 @@ class QuantumSpeculator(MTPSpeculator):
                     self.req_states.all_token_ids.gpu, self.req_states.total_len.gpu,
                     drafts[:, :outer_k], self.draft_token_confidence_probs[:n, :outer_k],
                     idx, outer_k)
+        if self.probe_period > 0:
+            self.probe_phase[idx] += 1
+            phase = (self.probe_phase[idx] % self.probe_period) == 0
+            probe_pos = self.pos_arange[:outer_k].unsqueeze(0) >= max(outer_k - self.probe_width, 1)
+            boost = phase.unsqueeze(1) & probe_pos
+            cur_conf = self.draft_token_confidence_probs[:n, :outer_k]
+            self.draft_token_confidence_probs[:n, :outer_k] = torch.where(
+                boost, cur_conf.clamp_min(self.probe_confidence), cur_conf)
         if not fused_memory_applied or field_active:
             self.prev_drafts[idx, :outer_k] = drafts[:, :outer_k]
             self.prev_len[idx] = self.req_states.total_len.gpu[idx].long()
@@ -531,6 +544,7 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         self.prev_drafts = torch.full((self.max_num_reqs, K), -1, dtype=torch.int64, device=device)
         self.prev_len = torch.zeros(self.max_num_reqs, dtype=torch.int64, device=device)
         self.pos_arange = torch.arange(K, device=device)
+        self.probe_phase = torch.zeros(self.max_num_reqs, dtype=torch.int32, device=device)
         self.match_prior = torch.tensor([0.20, 0.30, 0.45, 0.55, 0.65, 0.72, 0.82, 0.90, 0.95],
                                         device=device, dtype=torch.float32)
         self.match_prior_alpha = float(os.environ.get("QUANTUM_MATCH_PRIOR_ALPHA", "8"))
@@ -541,6 +555,9 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         self.field_min_conf = opt("field_min_conf", "QUANTUM_FIELD_MIN_CONF", 0.55, float)
         self.field_rounds = opt("field_rounds", "QUANTUM_FIELD_ROUNDS", 2, int)
         self.use_branch_memory = opt("branch_memory", "QUANTUM_BRANCH_MEMORY", 0, int) != 0
+        self.probe_period = opt("probe_period", "QUANTUM_PROBE_PERIOD", 0, int)
+        self.probe_width = opt("probe_width", "QUANTUM_PROBE_WIDTH", 2, int)
+        self.probe_confidence = opt("probe_confidence", "QUANTUM_PROBE_CONFIDENCE", 0.95, float)
         self.memory_stream = None
         self.memory_event = None
         if self.suffix is not None and device.type == "cuda" and self.memory_stream_enabled:
@@ -578,6 +595,7 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         super().add_request(req_index)
         self.prev_drafts[req_index].fill_(-1)
         self.prev_len[req_index] = 0
+        self.probe_phase[req_index] = 0
         if self.memory_bypass:
             self._bypass_gate_gpu[req_index].zero_()
             self._bypass_locked.discard(int(req_index))
@@ -811,6 +829,14 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                     self.req_states.all_token_ids.gpu, self.req_states.total_len.gpu,
                     drafts[:, :outer_k], self.draft_token_confidence_probs[:n, :outer_k],
                     idx, outer_k)
+        if self.probe_period > 0:
+            self.probe_phase[idx] += 1
+            phase = (self.probe_phase[idx] % self.probe_period) == 0
+            probe_pos = self.pos_arange[:outer_k].unsqueeze(0) >= max(outer_k - self.probe_width, 1)
+            boost = phase.unsqueeze(1) & probe_pos
+            cur_conf = self.draft_token_confidence_probs[:n, :outer_k]
+            self.draft_token_confidence_probs[:n, :outer_k] = torch.where(
+                boost, cur_conf.clamp_min(self.probe_confidence), cur_conf)
         if not fused_memory_applied or field_active:
             self.prev_drafts[idx, :outer_k] = drafts[:, :outer_k]
             self.prev_len[idx] = self.req_states.total_len.gpu[idx].long()
