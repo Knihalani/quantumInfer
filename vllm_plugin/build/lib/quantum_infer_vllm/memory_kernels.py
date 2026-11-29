@@ -317,21 +317,6 @@ try:
             num_warps=4,
         )
 
-    TRITON_MEMORY_AVAILABLE = True
-except Exception:  # pragma: no cover
-    TRITON_MEMORY_AVAILABLE = False
-
-    def quantum_memory_tail_fused(*args, **kwargs):
-        raise RuntimeError("Triton memory kernel is unavailable")
-
-    def capture_measurement_top2(*args, **kwargs):
-        raise RuntimeError("Triton memory kernel is unavailable")
-
-    def quantum_probe_waveform(*args, **kwargs):
-        raise RuntimeError("Triton memory kernel is unavailable")
-
-try:
-
     @triton.jit
     def _quantum_probe_waveform_kernel(
         conf_ptr, phase_ptr, idx_mapping_ptr, num_sampled_ptr, horizon_ptr,
@@ -506,5 +491,19 @@ try:
             K_PO2=triton.next_power_of_2(max(K, 1)),
             num_warps=1,
         )
-except Exception:
-    pass
+
+    TRITON_MEMORY_AVAILABLE = True
+except Exception:  # pragma: no cover
+    TRITON_MEMORY_AVAILABLE = False
+
+    def quantum_memory_tail_fused(*args, **kwargs):
+        raise RuntimeError("Triton memory kernel is unavailable")
+
+    def capture_measurement_top2(*args, **kwargs):
+        raise RuntimeError("Triton memory kernel is unavailable")
+
+    def quantum_probe_waveform(*args, **kwargs):
+        raise RuntimeError("Triton memory kernel is unavailable")
+
+    def quantum_suffix_tail_fused(*args, **kwargs):
+        raise RuntimeError("Triton memory kernel is unavailable")
