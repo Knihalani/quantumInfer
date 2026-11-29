@@ -164,6 +164,23 @@ class QuantumSpeculator(MTPSpeculator):
                 drafts[:, :outer_k] = torch.where(take, sd[:n, :outer_k], drafts[:, :outer_k])
                 self.draft_token_confidence_probs[idx, :outer_k] = torch.where(
                     take, sc, self.draft_token_confidence_probs[idx, :outer_k])
+            elif self.mix_mode == "stitch":
+                # Coherent overlap stitching. A raw MTP-prefix/suffix-tail splice is
+                # usually conditioned on two different worlds. Here the chains may
+                # only diverge at their first disagreement, so every token before the
+                # suffix tail is exactly the prefix that suffix continuation followed.
+                matches = (sd[:n, :outer_k] == drafts[:, :outer_k]).long()
+                overlap = torch.cumprod(matches, dim=1).sum(dim=1)
+                min_overlap = int(os.environ.get("QUANTUM_STITCH_MIN_OVERLAP", "2"))
+                can_stitch = (overlap >= min_overlap)[:, None]
+                tail_pos = self.pos_arange[:outer_k].unsqueeze(0) >= overlap.unsqueeze(1)
+                use_suffix_tail = can_stitch & tail_pos
+                drafts[:, :outer_k] = torch.where(
+                    use_suffix_tail, sd[:n, :outer_k], drafts[:, :outer_k])
+                sc = self.suffix.draft_token_confidence_probs[idx, :outer_k]
+                cur = self.draft_token_confidence_probs[idx, :outer_k]
+                self.draft_token_confidence_probs[idx, :outer_k] = torch.where(
+                    use_suffix_tail, sc, cur)
             else:
                 # MTP owns the high-confidence prefix; suffix memory extends the chain.
                 drafts[:, mtp_k:outer_k] = sd[:n, mtp_k:outer_k]
