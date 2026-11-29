@@ -50,3 +50,18 @@ def test_topology_optimizer_respects_budget_and_improves_chain():
 def test_topology_optimizer_minimum_budget():
     topo, _ = optimize_branching_topology(torch.full((4, 2), 0.8), node_budget=1)
     assert topo.num_nodes == 1
+
+
+def test_tree_positions_and_ancestor_mask():
+    from quantum_infer_vllm.universe import ancestor_mask, root_paths, tree_positions
+    topo = branching_topology(depth=3, width=2, branch_depths=(1,))
+    pos = tree_positions(topo, 100)
+    assert pos.tolist()[:2] == [101, 101]
+    mask = ancestor_mask(topo)
+    # Correct root branch node 1 sees itself and its depth-2 child node 3 sees both.
+    assert bool(mask[1, 1])
+    assert bool(mask[3, 1])
+    # Parallel wrong-root universe node 0 is not visible to the correct branch child.
+    assert not bool(mask[3, 0])
+    paths = root_paths(topo)
+    assert paths[3] == [1, 3]

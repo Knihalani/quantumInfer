@@ -287,3 +287,48 @@ def optimize_branching_topology(
     if best is None:
         raise ValueError("node_budget cannot fit even a depth-1 chain")
     return best
+
+
+def tree_positions(topology: TreeTopology, committed_len: int | torch.Tensor) -> torch.Tensor:
+    """Absolute positions of tree nodes after a committed prefix length.
+
+    If committed_len is scalar the result is [N]; if it is [B] the result is
+    [B,N]. Position equality at a shared depth is deliberate: parallel
+    universes occupy the same causal distance from the root, and only one can
+    survive measurement collapse.
+    """
+    if torch.is_tensor(committed_len):
+        return committed_len.reshape(-1, 1) + topology.depths.to(committed_len.device).reshape(1, -1)
+    return topology.depths + int(committed_len)
+
+
+def ancestor_mask(topology: TreeTopology) -> torch.Tensor:
+    """Boolean [N,N] tree attention mask: mask[i,j] means node j is visible to i."""
+    n = topology.num_nodes
+    parents = topology.parents.cpu().tolist()
+    visible = torch.zeros((n, n), dtype=torch.bool)
+    for i in range(n):
+        j = i
+        while j >= 0:
+            visible[i, j] = True
+            if j == 0 and parents[j] < 0:
+                break
+            pj = parents[j]
+            if pj < 0:
+                break
+            j = pj
+    return visible
+
+
+def root_paths(topology: TreeTopology) -> list[list[int]]:
+    """Node-index paths from each depth-1 universe root through each node."""
+    parents = topology.parents.cpu().tolist()
+    paths: list[list[int]] = []
+    for i in range(len(parents)):
+        path = [i]
+        p = parents[i]
+        while p >= 0:
+            path.append(p)
+            p = parents[p]
+        paths.append(list(reversed(path)))
+    return paths

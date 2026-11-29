@@ -453,6 +453,15 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         if self.suffix is not None and device.type == "cuda" and self.memory_stream_enabled:
             self.memory_stream = torch.cuda.Stream(device=device)
             self.memory_event = torch.cuda.Event()
+        self.memory_bypass = opt("memory_bypass", "QUANTUM_MEMORY_BYPASS", 0, int) != 0
+        self.bypass_min_survival = opt("bypass_min_survival", "QUANTUM_BYPASS_MIN_SURVIVAL", 0.25, float)
+        if self.memory_bypass:
+            self._bypass_gate_gpu = torch.zeros((self.max_num_reqs, 2), dtype=torch.float32, device=device)
+            self._bypass_gate_cpu = [torch.zeros((self.max_num_reqs, 2), dtype=torch.float32,
+                                                 pin_memory=True) for _ in range(2)]
+            self._bypass_events = [torch.cuda.Event() for _ in range(2)]
+            self._bypass_write_slot = 0
+            self._bypass_last_slot = -1
         self.measurements = torch.full((self.max_num_reqs, K + 1), -1, dtype=torch.int64, device=device)
         self.jacobi_mask = torch.zeros((self.max_num_reqs, K), dtype=torch.bool, device=device)
         self.jacobi_stats = torch.zeros((K, 2), dtype=torch.float32, device=device)
@@ -468,6 +477,8 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         super().add_request(req_index)
         self.prev_drafts[req_index].fill_(-1)
         self.prev_len[req_index] = 0
+        if self.memory_bypass:
+            self._bypass_gate_gpu[req_index].zero_()
         if self.suffix is not None:
             self.suffix.add_request(req_index)
 
@@ -492,6 +503,14 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
         n0 = input_batch.num_reqs
         pre_sd = None
         memory_async = False
+        stale_bypass_ok = False
+        if self.memory_bypass and self._bypass_last_slot >= 0:
+            last_slot = self._bypass_last_slot
+            if self._bypass_events[last_slot].query():
+                ids = input_batch.idx_mapping_np[:n0]
+                gates = self._bypass_gate_cpu[last_slot].numpy()[ids]
+                stale_bypass_ok = bool(np.all((gates[:, 0] > 0.5)
+                                              & (gates[:, 1] >= self.bypass_min_survival)))
         if (self.suffix is not None and not dummy_run and not is_profile
                 and n0 <= self.suffix_max_batch and self.memory_stream is not None
                 and not torch.cuda.is_current_stream_capturing()):
@@ -506,19 +525,22 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                     is_profile=is_profile, num_speculative_tokens=outer_k)
             self.memory_event.record(self.memory_stream)
             memory_async = True
-        drafts = super().propose(
-            input_batch, attn_metadata, slot_mappings, last_hidden_states, aux_hidden_states,
-            num_sampled, num_rejected, last_sampled, next_prefill_tokens, temperature, seeds,
-            dp_sync_state=dp_sync_state, dummy_run=dummy_run,
-            skip_attn_for_dummy_run=skip_attn_for_dummy_run, mm_inputs=mm_inputs,
-            is_profile=is_profile, num_speculative_tokens=num_speculative_tokens)
+        if stale_bypass_ok:
+            drafts = None
+        else:
+            drafts = super().propose(
+                input_batch, attn_metadata, slot_mappings, last_hidden_states, aux_hidden_states,
+                num_sampled, num_rejected, last_sampled, next_prefill_tokens, temperature, seeds,
+                dp_sync_state=dp_sync_state, dummy_run=dummy_run,
+                skip_attn_for_dummy_run=skip_attn_for_dummy_run, mm_inputs=mm_inputs,
+                is_profile=is_profile, num_speculative_tokens=num_speculative_tokens)
         if dummy_run:
             return drafts
         n = input_batch.num_reqs
         idx = input_batch.idx_mapping
         K = self.num_speculative_steps
         dlen = min(self.dspark_len, outer_k)
-        if dlen < outer_k:
+        if drafts is not None and dlen < outer_k:
             drafts[:, dlen:outer_k] = -1
         if self.use_jacobi:
             pos = self.pos_arange.unsqueeze(0)
@@ -546,8 +568,48 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                 prior = self.match_prior[(bucket % 9).clamp(max=8)].unsqueeze(1) * self.match_prior_scale
                 conf = (acc + prior * self.match_prior_alpha) / (obs + self.match_prior_alpha)
                 valid = self.suffix.num_valid[:n].unsqueeze(1) > self.pos_arange[:outer_k].unsqueeze(0)
-                self.suffix.draft_token_confidence_probs[:n, :outer_k] = torch.where(
-                    valid, conf, torch.zeros_like(conf))
+                conf = torch.where(valid, conf, torch.zeros_like(conf))
+                self.suffix.draft_token_confidence_probs[:n, :outer_k] = conf
+                if self.memory_bypass:
+                    survival = conf.clamp_min(1e-3).log().sum(dim=1).exp()
+                    full = self.suffix.num_valid[:n] >= outer_k
+                    self._bypass_gate_gpu[idx, 0] = full.float()
+                    self._bypass_gate_gpu[idx, 1] = survival
+                    wslot = self._bypass_write_slot
+                    self._bypass_gate_cpu[wslot].copy_(self._bypass_gate_gpu, non_blocking=True)
+                    self._bypass_events[wslot].record()
+                    self._bypass_last_slot = wslot
+                    self._bypass_write_slot ^= 1
+                    if stale_bypass_ok:
+                        drafts = sd[:n, :outer_k].clone()
+                        chain_conf = conf.clone()
+                        if self.use_jacobi:
+                            cur = self.req_states.total_len.gpu[idx].long()
+                            shift = (cur - self.prev_len[idx]).clamp(0, K - 1)
+                            src = self.pos_arange[:outer_k].unsqueeze(0) + shift.unsqueeze(1)
+                            valid_draft = (src < K) & (shift.unsqueeze(1) > 0)
+                            valid_meas = (src <= K) & (shift.unsqueeze(1) > 0)
+                            jac = torch.gather(self.prev_drafts[idx], 1, src.clamp(max=K - 1))
+                            live = valid_draft
+                            if self.use_measurements:
+                                jac_meas = torch.gather(self.measurements[idx], 1, src.clamp(max=K))
+                                use_meas = valid_meas & (jac_meas >= 0)
+                                jac = torch.where(use_meas, jac_meas, jac)
+                                live = use_meas | (valid_draft & ~use_meas)
+                            js = self.jacobi_stats[:outer_k, :]
+                            jc = ((js[:, 0] + self.jacobi_prior * self.jacobi_prior_alpha)
+                                  / (js[:, 1] + self.jacobi_prior_alpha))
+                            jgrid = jc.unsqueeze(0).expand_as(chain_conf)
+                            use_jac = live & (jac >= 0) & (jgrid > chain_conf)
+                            drafts = torch.where(use_jac, jac, drafts)
+                            chain_conf = torch.where(use_jac, jgrid, chain_conf)
+                            self.jacobi_mask[idx, :outer_k] = self.jacobi_mask[idx, :outer_k] | use_jac
+                        self.draft_token_confidence_probs[:n, :outer_k] = chain_conf
+                        self.prev_drafts[idx, :outer_k] = drafts
+                        self.prev_len[idx] = self.req_states.total_len.gpu[idx].long()
+                        if self.use_measurements:
+                            self.measurements.fill_(-1)
+                        return drafts
             if self.mix_mode == "confidence":
                 mc = self.draft_token_confidence_probs[:n, :outer_k].clamp_min(1e-3)
                 sc = self.suffix.draft_token_confidence_probs[:n, :outer_k].clamp_min(1e-3)
@@ -574,6 +636,8 @@ class QuantumDSparkSpeculator(DSparkSpeculator):
                 drafts[:, dlen:outer_k] = sd[:n, dlen:outer_k]
                 self.draft_token_confidence_probs[:n, dlen:outer_k] = (
                     self.suffix.draft_token_confidence_probs[:n, dlen:outer_k])
+        if drafts is None:
+            raise RuntimeError("quantumd memory bypass requires adaptive verification confidences")
         if self.use_jacobi and dlen < outer_k:
             cur = self.req_states.total_len.gpu[idx].long()
             shift = (cur - self.prev_len[idx]).clamp(0, K - 1)
