@@ -163,3 +163,21 @@ def test_low_margin_runner_up_resonance_replaces_counterfactual_measurement():
                               measurement_alt=alt.clone())
     assert int(no_branch[0, 2]) == 50
     assert int(branch[0, 2]) == 60
+
+
+def test_capture_measurement_top2_kernel_matches_torch():
+    from quantum_infer_vllm.memory_kernels import capture_measurement_top2
+    torch.manual_seed(7)
+    rows, vocab, R, K = 5, 517, 3, 4
+    logits = torch.randn(rows, vocab)
+    idx = torch.tensor([0, 2, 1, 2, 0], dtype=torch.int64)
+    pos = torch.tensor([0, 3, 2, 4, 1], dtype=torch.int64)
+    meas = torch.full((R, K + 1), -1, dtype=torch.int64)
+    marg = torch.zeros(R, K + 1)
+    alt = torch.full((R, K + 1), -1, dtype=torch.int64)
+    capture_measurement_top2(logits, idx, pos, meas, marg, alt, K, block=64)
+    top2 = torch.topk(logits, 2, dim=-1)
+    flat = idx * (K + 1) + pos
+    assert torch.equal(meas.view(-1)[flat], top2.indices[:, 0])
+    assert torch.equal(alt.view(-1)[flat], top2.indices[:, 1])
+    assert torch.allclose(marg.view(-1)[flat], top2.values[:, 0] - top2.values[:, 1], atol=1e-5)

@@ -13,15 +13,16 @@ from vllm.v1.worker.gpu.spec_decode.speculator_config import register_speculativ
 from vllm.v1.worker.gpu.spec_decode.suffix.speculator import SuffixSpeculator
 
 try:
-    from .memory_kernels import TRITON_MEMORY_AVAILABLE, quantum_memory_tail_fused, quantum_suffix_tail_fused
+    from .memory_kernels import TRITON_MEMORY_AVAILABLE, quantum_memory_tail_fused, quantum_suffix_tail_fused, capture_measurement_top2
     from .measurement_field import TRITON_FIELD_AVAILABLE, ContextMeasurementField
 except Exception:
     try:
-        from memory_kernels import TRITON_MEMORY_AVAILABLE, quantum_memory_tail_fused, quantum_suffix_tail_fused
+        from memory_kernels import TRITON_MEMORY_AVAILABLE, quantum_memory_tail_fused, quantum_suffix_tail_fused, capture_measurement_top2
         from measurement_field import TRITON_FIELD_AVAILABLE, ContextMeasurementField
     except Exception:
         TRITON_MEMORY_AVAILABLE = False
         quantum_memory_tail_fused = None
+        capture_measurement_top2 = None
         TRITON_FIELD_AVAILABLE = False
         ContextMeasurementField = None
 
@@ -57,18 +58,24 @@ def _measurement_capture_patch():
                 expanded_idx_mapping = args[5] if len(args) > 5 else kwargs["expanded_idx_mapping"]
                 expanded_local_pos = args[6] if len(args) > 6 else kwargs["expanded_local_pos"]
                 num_steps = args[9] if len(args) > 9 else kwargs["num_speculative_steps"]
-                vals = target_logits.argmax(dim=-1)
-                flat = (expanded_idx_mapping.long() * (num_steps + 1)
-                        + expanded_local_pos.long())
-                _MEASUREMENTS.view(-1).index_copy_(0, flat, vals)
-                if _MEASUREMENT_MARGINS is not None or _MEASUREMENT_ALT is not None:
-                    top2 = torch.topk(target_logits, 2, dim=-1)
-                    if _MEASUREMENT_MARGINS is not None:
-                        margins = (top2.values[..., 0] - top2.values[..., 1]).clamp(0.0, 50.0)
-                        _MEASUREMENT_MARGINS.view(-1).index_copy_(0, flat, margins)
-                    if _MEASUREMENT_ALT is not None:
-                        alt = top2.indices[..., 1]
-                        _MEASUREMENT_ALT.view(-1).index_copy_(0, flat, alt)
+                if capture_measurement_top2 is not None and target_logits.is_cuda:
+                    capture_measurement_top2(
+                        target_logits, expanded_idx_mapping, expanded_local_pos,
+                        _MEASUREMENTS, _MEASUREMENT_MARGINS, _MEASUREMENT_ALT,
+                        num_steps)
+                else:
+                    vals = target_logits.argmax(dim=-1)
+                    flat = (expanded_idx_mapping.long() * (num_steps + 1)
+                            + expanded_local_pos.long())
+                    _MEASUREMENTS.view(-1).index_copy_(0, flat, vals)
+                    if _MEASUREMENT_MARGINS is not None or _MEASUREMENT_ALT is not None:
+                        top2 = torch.topk(target_logits, 2, dim=-1)
+                        if _MEASUREMENT_MARGINS is not None:
+                            margins = (top2.values[..., 0] - top2.values[..., 1]).clamp(0.0, 50.0)
+                            _MEASUREMENT_MARGINS.view(-1).index_copy_(0, flat, margins)
+                        if _MEASUREMENT_ALT is not None:
+                            alt = top2.indices[..., 1]
+                            _MEASUREMENT_ALT.view(-1).index_copy_(0, flat, alt)
             except Exception:
                 pass
         return _ORIGINAL_REJECTION_SAMPLE(target_logits, *args, **kwargs)
